@@ -68,11 +68,12 @@ function lineClass(frame: Frame) {
 }
 
 // Compute annotations once per displayed row, rather than repeatedly in the template.
-const rows = computed(() => props.frames.map((frame) => {
+const clock = new Intl.DateTimeFormat("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+function formatRow(frame: Frame) {
   const date = new Date(frame.ts);
   return {
     frame,
-    time: `${date.toLocaleTimeString("zh-CN", { hour12: false })}.${String(date.getMilliseconds()).padStart(3, "0")}`,
+    time: `${clock.format(date)}.${String(date.getMilliseconds()).padStart(3, "0")}`,
     text: props.plain ? frame.text : props.showHex && !frame.hex
       ? Array.from(encoder.encode(frame.text), (byte) => byte.toString(16).padStart(2, "0").toUpperCase()).join(" ")
       : frame.hex ?? frame.text,
@@ -80,7 +81,22 @@ const rows = computed(() => props.frames.map((frame) => {
     error: props.plain ? undefined : errorAnnotation(frame),
     urc: props.plain ? undefined : urcAnnotation(frame),
   };
-}));
+}
+const rowCache = computed(() => {
+  // Changing a display option invalidates all derived row annotations.
+  void [props.plain, props.showHex, props.errorCodes, patterns.value];
+  return new WeakMap<Frame, ReturnType<typeof formatRow>>();
+});
+const rows = computed(() => {
+  const cache = rowCache.value;
+  return props.frames.map(frame => {
+    const existing = cache.get(frame);
+    if (existing) return existing;
+    const row = formatRow(frame);
+    cache.set(frame, row);
+    return row;
+  });
+});
 
 function scrollToLatest() {
   if (props.autoScroll && viewport.value) {
@@ -99,7 +115,7 @@ onActivated(scrollToLatest);
 <template>
   <div ref="viewport" class="terminal" :class="{ 'log-output': plain }" :style="{ fontSize: fontSize + 'px' }" role="log" aria-live="off">
     <div v-if="hiddenCount > 0" class="cap-hint">
-      ↑ 还有 {{ hiddenCount.toLocaleString() }} 行未显示（数据已保留，可用过滤或保存日志查看全部）
+      ↑ 还有 {{ hiddenCount.toLocaleString() }} 行未显示（可过滤或导出最近的缓存记录）
     </div>
     <div v-for="row in rows" :key="row.frame.seq" class="line" :class="row.className">
       <span v-if="showTime" class="ts">{{ row.time }}</span>

@@ -128,6 +128,9 @@ pub struct AtOutcome {
 /// 串口执行抽象：UI 层用真实 Session 实现，单测用剧本 mock 实现。
 pub trait AtExecutor {
     fn execute(&mut self, cmd: &str, timeout_ms: u64) -> AtOutcome;
+    fn channel_lost(&self) -> bool {
+        false
+    }
     /// 重试间隔等待（mock 可空实现加速测试）
     fn sleep_ms(&mut self, ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -320,39 +323,46 @@ pub fn validate_flow(flow: &DiagFlow) -> Vec<String> {
 /// - 全部为纯查询指令 → "readonly"
 /// - 无指令或无法判断 → "unknown"
 ///
-/// FAE 可在 YAML 中显式标注 execution_mode 覆盖推断结果；本函数用于自动转换
-/// 生成、加载时补全未标注的流程。
+/// A manual label may raise risk but must never hide a write, including
+/// commands collected only after a failed rule.
 pub fn infer_execution_mode(flow: &DiagFlow) -> String {
-    // 若已显式标注非 unknown 值，保留人工标注
-    if flow.execution_mode != "unknown" {
-        return flow.execution_mode.clone();
+    if flow.execution_mode == "mutating" {
+        return "mutating".into();
     }
-    let mut has_readonly = false;
+    let mut known = true;
+    let mut seen = false;
     for step in &flow.steps {
-        for cmd in &step.send {
-            let upper = cmd.trim().to_uppercase();
-            if upper.is_empty() {
-                continue;
-            }
+        for cmd in step
+            .send
+            .iter()
+            .chain(step.evaluate.iter().flat_map(|r| &r.collect))
+        {
+            let upper = cmd.trim().to_ascii_uppercase().replace(' ', "");
             if is_mutating_command(&upper) {
                 return "mutating".into();
             }
-            if is_readonly_command(&upper) {
-                has_readonly = true;
-            }
+            known &= is_readonly_command(&upper);
+            seen = true;
         }
     }
-    if has_readonly {
-        "readonly".into()
-    } else {
-        "unknown".into()
-    }
+    if known && seen { "readonly" } else { "unknown" }.into()
+}
+
+/// AT+CGPADDR=<cid> reads an address. Do not extend the exception to compound commands.
+pub fn is_address_query(upper: &str) -> bool {
+    upper
+        .strip_prefix("AT+CGPADDR=")
+        .is_some_and(|arg| arg.parse::<u8>().is_ok())
 }
 
 /// 判定指令是否会修改设备状态（写入/重启/关机/建立连接/激活 PDP 等）。
 fn is_mutating_command(upper: &str) -> bool {
+    if is_address_query(upper) {
+        return false;
+    }
     // 写 Flash / 重启 / 关机 / 恢复出厂
     const MUTATING_PREFIXES: &[&str] = &[
+        "AT&F",
         "AT+MREBOOT",
         "AT+CFUN=0",
         "AT+CFUN=1,1",
@@ -407,12 +417,20 @@ fn is_mutating_command(upper: &str) -> bool {
 
 /// 判定指令是否为纯查询（不修改设备状态）。
 fn is_readonly_command(upper: &str) -> bool {
+    if is_address_query(upper) {
+        return true;
+    }
+    if upper.contains(';') {
+        return false;
+    }
     // 以 ? 结尾的查询指令
     if upper.ends_with('?') {
         return true;
     }
     // 已知只读族前缀
     const READONLY_PREFIXES: &[&str] = &[
+        "AT",
+        "AT+CCID",
         "AT+CSQ",
         "AT+CEREG",
         "AT+CREG",
@@ -437,7 +455,7 @@ fn is_readonly_command(upper: &str) -> bool {
         "AT+MSWVER",
         "AT+CEER",
     ];
-    READONLY_PREFIXES.iter().any(|p| upper.starts_with(p))
+    READONLY_PREFIXES.contains(&upper)
 }
 
 fn interpolate(template: &str, vars: &HashMap<String, String>) -> String {
@@ -538,7 +556,31 @@ fn run_step(
             raw.push(format!("> {cmd}"));
             raw.extend(outcome.lines.iter().cloned());
             raw.push(outcome.final_code.clone());
-            vars.insert("final".into(), outcome.final_code.clone());
+            if outcome.final_code == "CANCELLED" {
+                exec.disarm_urc();
+                return cancelled_step_report(step, started);
+            }
+            // Never turn an earlier error into success with a later OK.
+            if !vars.contains_key("final") || outcome.final_code != "OK" {
+                vars.insert("final".into(), outcome.final_code.clone());
+            }
+            if matches!(
+                outcome.final_code.as_str(),
+                "TIMEOUT" | "DISCONNECTED" | "OVERFLOW"
+            ) {
+                exec.disarm_urc();
+                return StepReport {
+                    id: step.id.clone(),
+                    title: step.title.clone(),
+                    result: "fail".into(),
+                    detail: String::new(),
+                    reason: format!("通道中断：{}", outcome.final_code),
+                    suggestion: "检查连接与迟到响应后重新开始".into(),
+                    raw,
+                    collected: vec![],
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                };
+            }
             // 2. 正则提取命名捕获（对所有响应行尝试，首个命中生效）
             if let Some(re) = &parse_re {
                 for line in &outcome.lines {
@@ -636,12 +678,18 @@ fn run_step(
                 .as_ref()
                 .map(|w| eval_expr(w, &vars))
                 .unwrap_or(false);
+        if rule.result == "pass" && vars.get("final").is_some_and(|code| code != "OK") {
+            continue;
+        }
         if !hit {
             continue;
         }
         // 5. 补采信息
         let mut collected = Vec::new();
         for cmd in &rule.collect {
+            if should_cancel() || exec.channel_lost() {
+                break;
+            }
             let o = exec.execute(cmd, step.timeout_ms);
             let mut lines = o.lines.clone();
             lines.push(o.final_code.clone());
@@ -735,7 +783,7 @@ pub fn run_flow_controlled(
                 .any(|r| r.abort && r.result == report.result);
         on_step(&report);
         steps.push(report);
-        if should_abort {
+        if should_abort || exec.channel_lost() {
             aborted = true;
         }
     }
@@ -748,9 +796,10 @@ pub fn run_flow_controlled(
         .map(|(_, report)| report);
     let required_results: Vec<&StepReport> = required_steps.collect();
 
-    let overall = if required_results
-        .iter()
-        .any(|s| s.result == "fail" || s.result == "skip")
+    let overall = if exec.channel_lost()
+        || required_results
+            .iter()
+            .any(|s| s.result == "fail" || s.result == "skip")
     {
         "fail"
     } else if required_results.iter().any(|s| s.result == "warn") {
@@ -809,6 +858,9 @@ mod tests {
             let s = self.scenario;
             if cmd == "AT" {
                 return ok(vec![]);
+            }
+            if cmd == "AT+CIMI" {
+                return ok(vec!["12345"]);
             }
             if cmd.starts_with("AT+CPIN?") {
                 return match s {
@@ -920,10 +972,11 @@ mod tests {
     }
 
     #[test]
-    fn scenario_apn_wrong_fails_at_pdp() {
+    fn missing_address_warns_without_activating() {
         let r = run("apn_wrong");
         let pdp = r.steps.iter().find(|s| s.id == "pdp").unwrap();
-        assert_eq!(pdp.result, "fail");
+        assert_eq!(pdp.result, "warn");
+        assert!(!pdp.raw.iter().any(|s| s.contains("CGACT=")));
         assert!(pdp.suggestion.contains("APN"));
     }
 
@@ -1073,9 +1126,31 @@ mod tests {
     }
 
     #[test]
-    fn infer_preserves_explicit_annotation() {
+    fn explicit_readonly_cannot_hide_a_write() {
         let flow = mk_flow(vec!["AT+MREBOOT"], "readonly");
-        assert_eq!(infer_execution_mode(&flow), "readonly");
+        assert_eq!(infer_execution_mode(&flow), "mutating");
+        assert_eq!(infer_execution_mode(&load_flow()), "readonly");
+        assert_eq!(
+            infer_execution_mode(&mk_flow(vec!["AT+CSQ", "AT+VENDOR"], "readonly")),
+            "unknown"
+        );
+        let active: DiagFlow =
+            serde_yaml::from_str(include_str!("../../data/diagnostics/pdp_activate.yaml")).unwrap();
+        assert_eq!(infer_execution_mode(&active), "mutating");
+        assert!(!active.verified);
+    }
+
+    #[test]
+    fn missing_identity_cannot_be_masked_by_later_success() {
+        let result = run("normal");
+        let step = result
+            .steps
+            .iter()
+            .find(|s| s.id == "sim_identity")
+            .unwrap();
+        assert_eq!(step.result, "warn");
+        assert!(step.raw.iter().any(|s| s == "ERROR"));
+        assert_eq!(step.raw.last().unwrap(), "OK");
     }
 
     /// expect_urc：等到 URC → 捕获组入变量表；等不到 → urc=0 走失败分支

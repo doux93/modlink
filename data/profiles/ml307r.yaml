@@ -103,7 +103,7 @@ at_commands:
     doc: "设置串口波特率。修改后当前连接会失效，需按新波特率重连——注意保存配置的时机。"
 
 # 适用的诊断流程（M3 使用）
-diagnostics: [network_attach]
+diagnostics: [network_attach, pdp_activate]
 
 # 错误码表引用（叠加顺序：后者覆盖前者同码）
 error_code_tables: [cme_standard, cms_standard]

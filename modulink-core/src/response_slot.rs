@@ -20,7 +20,7 @@ impl<T> ResponseSlot<T> {
     pub fn begin(&mut self, value: T) -> Result<(), &'static str> {
         if self.draining {
             return Err(
-                "上条指令已超时，正在等待其终结响应；请稍后重试，持续无响应时复位设备后重连",
+                "上条指令已超时、取消或超限，正在等待其终结响应；请稍后重试，持续无响应时复位设备后重连",
             );
         }
         if self.pending.is_some() {

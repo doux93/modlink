@@ -66,7 +66,7 @@ defaults:
       category: debug
       risk: none
       doc: "查询最近一次错误的扩展原因。"
-  diagnostics: [network_attach]
+  diagnostics: [network_attach, pdp_activate]
   error_code_tables: [cme_standard, cms_standard]
   intents:
     - phrases: ["查信号", "信号强度"]

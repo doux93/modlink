@@ -12,3 +12,4 @@ pub mod log_analysis;
 pub mod preview;
 pub mod response_slot;
 pub mod stress;
+pub mod framing;

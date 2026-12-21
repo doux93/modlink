@@ -7,7 +7,7 @@ import {
   NTooltip,
   useMessage,
 } from "naive-ui";
-import { ref, computed, onMounted } from "vue";
+import { ref, computed, onMounted, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { X, Cable, FileText, AlertTriangle } from "@lucide/vue";
@@ -56,16 +56,26 @@ function clearLogPane() {
 }
 
 const { busy: savingLog, error: logSaveError, run: saveLogAction } = useAsyncAction("保存日志失败", (error) => message.error(error));
-function savePortLog(port: string) {
+function savePortLog(port: string, previous = false) {
   return saveLogAction(async () => {
-    const target = store.executionTarget(port);
+    const snapshot = previous ? store.previousLog : store.sessions.find(s => s.port === port);
+    if (!snapshot) throw new Error("未找到该次会话");
+    const frames = "frames" in snapshot ? snapshot.frames : store.framesByPort[port] ?? [];
+    const target = { port: snapshot.port, sessionGeneration: snapshot.generation };
     const path = await saveDialog({
       defaultPath: `modulink_${target.port}_${Date.now()}.log`,
       filters: [{ name: "日志", extensions: ["log", "txt"] }],
     });
     if (!path) return;
-    await invoke("export_session_log", { port: target.port, sessionGeneration: target.sessionGeneration, path });
-    message.success(`${target.port} 日志已保存`);
+    if ("frames" in snapshot || !snapshot.connected || !store.sessions.includes(snapshot)) {
+      if (!frames.length) throw new Error("没有可保存的缓存日志");
+      const content = frames.map(f => `[${f.ts}] ${f.dir === "tx" ? ">>" : "<<"} ${f.hex ?? f.text}\n`).join("");
+      await invoke("save_text_file", { path, content });
+      message.success(`${target.port} 已保存缓存中的 ${frames.length} 帧`);
+    } else {
+      const count = await invoke<number>("export_session_log", { port, sessionGeneration: target.sessionGeneration, path });
+      message.success(`${target.port} 已保存 ${count} 帧`);
+    }
   });
 }
 function saveLogPane() {
@@ -128,25 +138,35 @@ const docHint = computed(() => {
   return prefix ?? null;
 });
 
+const pending = ref(new Set<string>());
+const sessionKey = computed(() => `${store.activePort}:${store.activeSession?.generation}`);
+const sending = computed(() => pending.value.has(sessionKey.value));
+let revision = 0;
+watch(input, () => { revision++; }, { flush: "sync" });
+watch(sessionKey, () => { input.value = ""; history.value = []; histIdx = -1; }, { flush: "sync" });
 async function send() {
   const data = input.value;
-  if (!data.trim() || !connected.value) return;
+  if (!data.trim() || !connected.value || sending.value) return;
+  const key = sessionKey.value;
+  const submitted = revision;
+  pending.value.add(key);
   try {
     await store.write(data, sendHex.value, appendNewline.value);
+    if (sessionKey.value !== key) return;
     if (history.value[0] !== data) history.value.unshift(data);
     if (history.value.length > 50) history.value.pop();
     histIdx = -1;
-    input.value = "";
+    if (revision === submitted) input.value = "";
   } catch (e) {
     message.error(String(e));
-  }
+  } finally { pending.value.delete(key); }
 }
 
 function onKey(e: KeyboardEvent) {
   if (e.isComposing || e.keyCode === 229) return;
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
-    send();
+    if (!e.repeat) void send();
   } else if (e.key === "ArrowUp") {
     if (histIdx < history.value.length - 1) {
       histIdx++;
@@ -193,6 +213,9 @@ function onKey(e: KeyboardEvent) {
       </n-tooltip>
       <n-button size="small" quaternary :disabled="!store.activePort" :loading="savingLog" @click="saveLog">
         保存日志
+      </n-button>
+      <n-button v-if="store.previousLog" size="small" quaternary :loading="savingLog" @click="savePortLog(store.previousLog.port, true)">
+        导出上次 {{ store.previousLog.port }}
       </n-button>
       <n-button size="small" quaternary :disabled="!store.activePort" @click="store.clear()">
         清屏
@@ -281,7 +304,7 @@ function onKey(e: KeyboardEvent) {
           <div class="input-side">
             <n-checkbox v-model:checked="sendHex" size="small">Hex</n-checkbox>
             <n-checkbox v-model:checked="appendNewline" size="small">回车换行</n-checkbox>
-            <n-button type="primary" :disabled="!connected" @click="send">发送</n-button>
+            <n-button type="primary" :disabled="!connected || sending" :loading="sending" @click="send">发送</n-button>
           </div>
         </div>
       </section>

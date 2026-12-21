@@ -377,10 +377,18 @@ async function startScenario() {
   // 未复核用例（自动转换生成）可能包含修改设备状态的高危指令或占位凭据，
   // 首次运行前要求用户明确确认。
   const flow = store.knowledge?.flows.find((f) => f.id === scFlowId.value);
+  const selectedPort = port.value;
+  const selectedSession = store.sessions.find(s => s.connected && s.port === selectedPort);
+  const selectedProfile = stressProfile.value?.id;
+  if (!selectedSession || !flow) { message.warning("请重新选择设备和流程"); return; }
   let allowUnverified = false;
   if (flow && !flow.verified) {
     const ok = await confirmUnverifiedFlow();
     if (!ok) return;
+    if (port.value !== selectedPort || !store.sessions.includes(selectedSession) || !selectedSession.connected ||
+        selectedProfile !== stressProfile.value?.id || scFlowId.value !== flow.id || !store.knowledge?.flows.includes(flow)) {
+      message.warning("设备或流程已变化，请重新确认"); return;
+    }
     allowUnverified = true;
   }
   resetCounters();
@@ -424,7 +432,14 @@ function start() { mode.value === "single" ? startSingle() : startScenario(); }
 async function stop() {
   if (!running.value || !runId.value) return;
   stopping.value = true;
-  await invoke("cancel_stress_test", { runId: runId.value });
+  const id = runId.value;
+  try {
+    if (!await invoke<boolean>("cancel_stress_test", { runId: id }) && runId.value === id) {
+      stopping.value = false;
+    }
+  } catch (e) {
+    if (runId.value === id) { stopping.value = false; message.error(String(e)); }
+  }
 }
 
 function esc(value: string) {

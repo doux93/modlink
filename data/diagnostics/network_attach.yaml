@@ -60,7 +60,7 @@ steps:
 
   - id: sim_identity
     title: "SIM 身份"
-    send: ["AT+CCID", "AT+CIMI"]
+    send: ["AT+ICCID", "AT+CIMI"]
     timeout_ms: 3000
     optional: true
     evaluate:
@@ -70,7 +70,7 @@ steps:
       - default: true
         result: warn
         reason: "ICCID/IMSI 采集不完整"
-        suggestion: "部分型号使用 AT+ICCID；可根据模组手册调整诊断流程"
+        suggestion: "部分型号使用 AT+CCID；可根据模组手册调整诊断流程"
 
   - id: signal
     title: "信号质量"
@@ -78,6 +78,9 @@ steps:
     timeout_ms: 3000
     parse: '\+CSQ: (?<rssi>\d+),(?<ber>\d+)'
     evaluate:
+      - when: "final != 'OK' || rssi == ''"
+        result: fail
+        reason: "未收到有效的信号值（{final}）"
       - when: "rssi == 99"
         result: fail
         reason: "无信号 (rssi=99)"
@@ -115,19 +118,18 @@ steps:
         abort: true
 
   - id: pdp
-    title: "PDP 激活"
-    send: ["AT+CGDCONT?", "AT+CGACT=1,1", "AT+CGPADDR=1"]
-    timeout_ms: 12000
-    parse: '\+CGPADDR: 1,"?(?<ip>[0-9.]+)"?'
+    title: "当前 PDP 地址（只查询）"
+    send: ["AT+CGDCONT?", "AT+CGPADDR=1"]
+    timeout_ms: 4000
+    parse: '\+CGPADDR:\s*1,\s*"?(?<ip>[0-9a-fA-F:.]+)"?'
     evaluate:
-      - when: "ip != '' && ip != '0.0.0.0'"
+      - when: "final == 'OK' && ip != '' && ip != '0.0.0.0' && ip != '::'"
         result: pass
-        detail: "已获取 IP: {ip}"
+        detail: "当前 IP: {ip}"
       - default: true
-        result: fail
-        reason: "PDP 激活失败或未获取 IP"
-        suggestion: "执行 AT+CGDCONT? 检查当前 APN，并与 SIM 卡运营商或专网配置核对；确认套餐流量正常"
-        abort: true
+        result: warn
+        reason: "未确认 CID 1 当前地址，未主动激活"
+        suggestion: "核对 APN 和注册状态。需要联网验证时单独选择主动激活 PDP 流程。"
 
   - id: operator
     title: "运营商信息"
@@ -143,18 +145,3 @@ steps:
         result: warn
         reason: "未解析到运营商名称"
         suggestion: "查看原始响应确认模组返回格式"
-
-  - id: dns_tcp
-    title: "数据连通"
-    send: ["AT+MDNSGIP=\"www.baidu.com\""]
-    timeout_ms: 10000
-    parse: '\+MDNSGIP: .*?"(?<ip>[0-9.]+)"'
-    optional: true
-    evaluate:
-      - when: "ip != ''"
-        result: pass
-        detail: "DNS 解析正常 ({ip})"
-      - default: true
-        result: warn
-        reason: "DNS 解析未成功（该型号可能不支持 MDNSGIP 指令）"
-        suggestion: "可改用业务指令直接验证（如 MIPOPEN 连业务服务器）"

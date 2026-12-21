@@ -33,7 +33,7 @@ fn app_handle() -> tauri::AppHandle {
 
 async fn open(manager: &SerialManager, app: &tauri::AppHandle, port: &str) -> u64 {
     manager
-        .open(app.clone(), port, 115200)
+        .open(app.clone(), port, 115200, None)
         .unwrap_or_else(|e| panic!("打开 {port} 失败: {e}"))
         .generation
 }
@@ -279,6 +279,7 @@ async fn stress_cancel_releases_lock() {
             session: session_clone,
             _exclusive: exclusive,
             armed_urc: None,
+            cancel: cancel2.clone(),
         };
         run_stress_controlled(&config, &mut exec, &mut |_, _, _| {}, &mut || {
             cancel2.load(Ordering::Relaxed)

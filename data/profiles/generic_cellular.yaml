@@ -119,7 +119,7 @@ at_commands:
     category: debug
     risk: none
     doc: "设置 +CME ERROR 错误码上报格式；排障前建议设为 2 取详细描述。"
-diagnostics: [network_attach]
+diagnostics: [network_attach, pdp_activate]
 error_code_tables: [cme_standard, cms_standard]
 intents:
   - phrases: ["查信号", "信号强度"]

@@ -24,6 +24,7 @@ import {
   Moon,
   CircleHelp,
 } from "@lucide/vue";
+import { version } from "../package.json";
 import DeviceContextBar from "./components/DeviceContextBar.vue";
 import AppIcon from "./components/AppIcon.vue";
 import BrandMark from "./components/BrandMark.vue";
@@ -192,7 +193,7 @@ watch(
                   <AppIcon :icon="Sun" :size="12" />
                 </template>
               </n-switch>
-              <small class="version">v0.1.0</small>
+              <small class="version">v{{ version }}</small>
             </div>
           </aside>
           <main class="content">

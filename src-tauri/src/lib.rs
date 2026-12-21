@@ -55,6 +55,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             crate::ipc::serial::list_serial_ports,
             crate::ipc::serial::open_serial,
+            crate::ipc::serial::open_log_directory,
             crate::ipc::serial::close_serial,
             crate::ipc::serial::open_serial_ports,
             crate::ipc::serial::serial_write,

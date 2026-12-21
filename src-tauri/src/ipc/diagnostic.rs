@@ -23,10 +23,14 @@ pub(crate) struct SessionExecutor {
     pub(crate) app: tauri::AppHandle,
     pub(crate) session: Arc<Session>,
     pub(crate) _exclusive: tokio::sync::OwnedMutexGuard<()>,
+    pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) armed_urc: Option<(u64, mpsc::Receiver<String>)>,
 }
 
 impl AtExecutor for SessionExecutor {
+    fn channel_lost(&self) -> bool {
+        self.session.channel_lost()
+    }
     fn execute(&mut self, cmd: &str, timeout_ms: u64) -> AtOutcome {
         if let Err(error) = validate_at_command(cmd) {
             return AtOutcome {
@@ -34,8 +38,12 @@ impl AtExecutor for SessionExecutor {
                 final_code: "ERROR".into(),
             };
         }
-        let r =
-            tauri::async_runtime::block_on(self.session.send_at_locked(&self.app, cmd, timeout_ms));
+        let r = tauri::async_runtime::block_on(self.session.send_at_locked(
+            &self.app,
+            cmd,
+            timeout_ms,
+            &self.cancel,
+        ));
         match r {
             Ok(res) => AtOutcome {
                 lines: res.lines,
@@ -43,7 +51,12 @@ impl AtExecutor for SessionExecutor {
             },
             Err(e) => AtOutcome {
                 lines: vec![e],
-                final_code: "ERROR".into(),
+                final_code: if self.session.channel_lost() {
+                    "DISCONNECTED"
+                } else {
+                    "ERROR"
+                }
+                .into(),
             },
         }
     }
@@ -148,7 +161,13 @@ pub async fn run_diagnostic(
         flow
     };
     let snapshot = KnowledgeSnapshot::capture(&knowledge, profile_id.as_deref());
-    let flow = authorize_flow_execution(
+    let session = manager.get_generation(&port, session_generation)?;
+    let cancel = tasks.register(run_id.clone(), ExecutionKind::Diagnostic)?;
+    {
+        let mut active = runs.0.lock();
+        active.insert(run_id.clone(), cancel.clone());
+    }
+    let authorization = authorize_flow_execution(
         paths.inner().clone(),
         manual_state.inner().clone(),
         pack_cache.inner().clone(),
@@ -157,14 +176,22 @@ pub async fn run_diagnostic(
         port.clone(),
         allow_unverified.unwrap_or(false),
         Vec::new(),
-    )
-    .await?;
-    let session = manager.get_generation(&port, session_generation)?;
-    let cancel = tasks.register(run_id.clone(), ExecutionKind::Diagnostic)?;
-    {
-        let mut active = runs.0.lock();
-        active.insert(run_id.clone(), cancel.clone());
-    }
+    );
+    // Register before the first await so a stop during verification cannot
+    // disappear or send the first command after the user has cancelled.
+    let authorized = tokio::select! {
+        biased;
+        _ = wait_cancel(&cancel) => Err("CANCELLED".to_string()),
+        result = authorization => result,
+    };
+    let flow = match authorized {
+        Ok(flow) => flow,
+        Err(error) => {
+            runs.0.lock().remove(&run_id);
+            tasks.unregister(&run_id);
+            return Err(error);
+        }
+    };
     let trace = ExecutionTrace::start(
         &app,
         run_id.clone(),
@@ -206,6 +233,7 @@ pub async fn run_diagnostic(
             session,
             _exclusive: exclusive,
             armed_urc: None,
+            cancel: cancel.clone(),
         };
         run_flow_controlled(
             &flow,

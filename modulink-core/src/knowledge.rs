@@ -355,9 +355,7 @@ impl KnowledgeStore {
             match serde_yaml::from_str::<crate::diag::DiagFlow>(&entry.1) {
                 Ok(f) => {
                     let mut f = f;
-                    if f.execution_mode == "unknown" {
-                        f.execution_mode = crate::diag::infer_execution_mode(&f);
-                    }
+                    f.execution_mode = crate::diag::infer_execution_mode(&f);
                     if store.flows.iter().any(|existing| existing.id == f.id) {
                         store
                             .warnings
@@ -446,9 +444,7 @@ impl KnowledgeStore {
             match serde_yaml::from_str::<crate::diag::DiagFlow>(&entry.1) {
                 Ok(f) => {
                     let mut f = f;
-                    if f.execution_mode == "unknown" {
-                        f.execution_mode = crate::diag::infer_execution_mode(&f);
-                    }
+                    f.execution_mode = crate::diag::infer_execution_mode(&f);
                     if store.flows.iter().any(|existing| existing.id == f.id) {
                         store.warnings.push(format!("重复诊断流程 id: {}", f.id));
                     }

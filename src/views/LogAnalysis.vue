@@ -52,6 +52,11 @@ const logPortOptions = computed(() => {
     .map((s) => ({ label: `${s.port} (log)`, value: s.port }));
 });
 
+async function openLogDirectory() {
+  try { await invoke("open_log_directory"); }
+  catch (e) { message.error(String(e)); }
+}
+
 async function pickFile() {
   const path = await openDialog({
     multiple: false,
@@ -127,6 +132,7 @@ function severityColor(sev: string) {
         <h2>日志分析</h2>
         <p class="sub">解析 AT 口交互 + log 口底层事件，自动关联错误码知识库</p>
       </div>
+      <n-button size="small" secondary @click="openLogDirectory">打开自动记录目录</n-button>
     </header>
 
     <div class="la-controls">

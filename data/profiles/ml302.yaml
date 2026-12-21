@@ -60,7 +60,7 @@ at_commands:
     category: system
     risk: reboot
     doc: "功能模式设置，AT+CFUN=1,1 重启模组——高危。"
-diagnostics: [network_attach]
+diagnostics: [network_attach, pdp_activate]
 error_code_tables: [cme_standard, cms_standard]
 intents:
   - phrases: ["查信号", "信号强度"]

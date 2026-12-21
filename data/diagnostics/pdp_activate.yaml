@@ -1,0 +1,39 @@
+schema: modulink/diagflow@1
+id: pdp_activate
+name: "主动激活 PDP 并测试 DNS"
+applies_to: ["cat1", "cat4", "redcap", "generic"]
+kind: checkup
+category: checkup
+source: "主动测试，会激活 CID 1 并可能触发联网"
+verified: false
+execution_mode: mutating
+steps:
+  - id: pdp
+    title: "PDP 激活"
+    send: ["AT+CGDCONT?", "AT+CGACT=1,1", "AT+CGPADDR=1"]
+    timeout_ms: 12000
+    parse: '\+CGPADDR: 1,"?(?<ip>[0-9.]+)"?'
+    evaluate:
+      - when: "final == 'OK' && ip != '' && ip != '0.0.0.0'"
+        result: pass
+        detail: "已获取 IP: {ip}"
+      - default: true
+        result: fail
+        reason: "PDP 激活失败或未获取 IP"
+        suggestion: "执行 AT+CGDCONT? 检查当前 APN，并与 SIM 卡运营商或专网配置核对；确认套餐流量正常"
+        abort: true
+
+  - id: dns_tcp
+    title: "数据连通"
+    send: ["AT+MDNSGIP=\"www.baidu.com\""]
+    timeout_ms: 10000
+    parse: '\+MDNSGIP: .*?"(?<ip>[0-9.]+)"'
+    optional: true
+    evaluate:
+      - when: "final == 'OK' && ip != ''"
+        result: pass
+        detail: "DNS 解析正常 ({ip})"
+      - default: true
+        result: warn
+        reason: "DNS 解析未成功（该型号可能不支持 MDNSGIP 指令）"
+        suggestion: "可改用业务指令直接验证（如 MIPOPEN 连业务服务器）"

@@ -130,6 +130,14 @@ pub fn run_stress_controlled(
         }
         let command_started = Instant::now();
         let outcome = exec.execute(config.command.trim(), config.timeout_ms);
+        if outcome.final_code == "CANCELLED" {
+            cancelled = true;
+            break;
+        }
+        let lost = matches!(
+            outcome.final_code.as_str(),
+            "TIMEOUT" | "DISCONNECTED" | "OVERFLOW"
+        );
         let sample = evaluate(
             index,
             outcome,
@@ -148,11 +156,15 @@ pub fn run_stress_controlled(
             }
         }
         on_sample(&sample, passed, failed);
-        if !sample.success && config.stop_on_failure {
+        if lost || exec.channel_lost() || (!sample.success && config.stop_on_failure) {
             stopped_on_failure = true;
             break;
         }
 
+        if should_cancel() {
+            cancelled = true;
+            break;
+        }
         if index < config.iterations && config.interval_ms > 0 {
             let mut remaining = config.interval_ms;
             while remaining > 0 {
@@ -404,12 +416,20 @@ pub fn infer_recovery_commands(flow: &DiagFlow) -> Vec<String> {
     found.into_iter().last().into_iter().collect()
 }
 
-fn run_recovery(commands: &[String], exec: &mut dyn AtExecutor, timeout_ms: u64) -> (u32, u32) {
+fn run_recovery(
+    commands: &[String],
+    exec: &mut dyn AtExecutor,
+    timeout_ms: u64,
+    should_cancel: &mut dyn FnMut() -> bool,
+) -> (u32, u32) {
     let mut attempts = 0u32;
     let mut failures = 0u32;
     for cmd in commands {
         if cmd.trim().is_empty() {
             continue;
+        }
+        if should_cancel() || exec.channel_lost() {
+            break;
         }
         attempts += 1;
         let outcome = exec.execute(cmd.trim(), timeout_ms);
@@ -420,13 +440,39 @@ fn run_recovery(commands: &[String], exec: &mut dyn AtExecutor, timeout_ms: u64)
     (attempts, failures)
 }
 
-fn percentile(values: &mut [u64], p: f64) -> u64 {
-    if values.is_empty() {
-        return 0;
+// Exact millisecond histogram. A long run with recurring delays uses one
+// counter per distinct latency rather than retaining every sample.
+#[derive(Default)]
+struct Latencies {
+    bins: std::collections::BTreeMap<u64, u32>,
+    count: u32,
+    sum: u128,
+}
+impl Latencies {
+    fn push(&mut self, ms: u64) {
+        *self.bins.entry(ms).or_default() += 1;
+        self.sum += u128::from(ms);
+        self.count += 1;
     }
-    values.sort_unstable();
-    let idx = ((values.len() as f64 * p).ceil() as usize).saturating_sub(1);
-    values[idx.min(values.len() - 1)]
+    fn min(&self) -> u64 {
+        self.bins.keys().next().copied().unwrap_or(0)
+    }
+    fn max(&self) -> u64 {
+        self.bins.keys().next_back().copied().unwrap_or(0)
+    }
+    fn avg(&self) -> f64 {
+        self.sum as f64 / self.count.max(1) as f64
+    }
+    fn p95(&self) -> u64 {
+        let mut rank = (u64::from(self.count) * 95).div_ceil(100);
+        for (&ms, &n) in &self.bins {
+            if rank <= u64::from(n) {
+                return ms;
+            }
+            rank -= u64::from(n);
+        }
+        0
+    }
 }
 
 /// 场景压测主入口。复用 run_flow_controlled 跑每一轮，外层套循环 + 失败恢复 + 取消。
@@ -455,10 +501,10 @@ pub fn run_scenario_stress(
     let mut cancelled = false;
     let mut stopped_on_failure = false;
     let mut time_limit_reached = false;
-    let mut round_latencies: Vec<u64> = Vec::new();
+    let mut round_latencies = Latencies::default();
     let mut failures: Vec<ScenarioRound> = Vec::new();
     let mut failures_truncated = false;
-    let mut step_latencies: std::collections::HashMap<String, (String, Vec<u64>)> =
+    let mut step_latencies: std::collections::HashMap<String, (String, Latencies)> =
         std::collections::HashMap::new();
     let mut clusters: std::collections::HashMap<(String, String), (u32, Vec<u32>)> =
         std::collections::HashMap::new();
@@ -482,6 +528,10 @@ pub fn run_scenario_stress(
             crate::diag::run_flow_controlled(flow, exec, &mut |_| {}, should_cancel);
         let round_elapsed = round_started.elapsed().as_millis() as u64;
 
+        if report.cancelled || should_cancel() {
+            cancelled = true;
+            break;
+        }
         let success = report.overall == "pass" || (config.warn_as_pass && report.overall == "warn");
 
         for step in &report.steps {
@@ -490,7 +540,7 @@ pub fn run_scenario_stress(
             }
             let entry = step_latencies
                 .entry(step.id.clone())
-                .or_insert_with(|| (step.title.clone(), Vec::new()));
+                .or_insert_with(|| (step.title.clone(), Latencies::default()));
             entry.1.push(step.elapsed_ms);
         }
 
@@ -557,8 +607,27 @@ pub fn run_scenario_stress(
             }
             on_round(&round, passed, failed);
 
+            if exec.channel_lost()
+                || report.steps.iter().any(|s| {
+                    s.raw
+                        .iter()
+                        .any(|v| matches!(v.as_str(), "TIMEOUT" | "DISCONNECTED" | "OVERFLOW"))
+                })
+            {
+                stopped_on_failure = true;
+                break;
+            }
             if config.failure_policy == "recover" && !recovery.is_empty() {
-                let (a, f) = run_recovery(&recovery, exec, config.recovery_timeout_ms);
+                let (a, f) =
+                    run_recovery(&recovery, exec, config.recovery_timeout_ms, should_cancel);
+                if should_cancel() {
+                    cancelled = true;
+                    break;
+                }
+                if exec.channel_lost() {
+                    stopped_on_failure = true;
+                    break;
+                }
                 recovery_attempts += a;
                 recovery_failures += f;
             }
@@ -606,18 +675,14 @@ pub fn run_scenario_stress(
     let completed = passed + failed;
     let mut step_stats: Vec<StepLatencyStat> = step_latencies
         .into_iter()
-        .map(|(id, (title, mut times))| StepLatencyStat {
+        .map(|(id, (title, times))| StepLatencyStat {
             step_id: id,
             step_title: title,
-            count: times.len() as u32,
-            min_ms: times.iter().copied().min().unwrap_or(0),
-            max_ms: times.iter().copied().max().unwrap_or(0),
-            avg_ms: if times.is_empty() {
-                0.0
-            } else {
-                times.iter().sum::<u64>() as f64 / times.len() as f64
-            },
-            p95_ms: percentile(&mut times, 0.95),
+            count: times.count,
+            min_ms: times.min(),
+            max_ms: times.max(),
+            avg_ms: times.avg(),
+            p95_ms: times.p95(),
         })
         .collect();
     let order: std::collections::HashMap<String, usize> = flow
@@ -649,15 +714,10 @@ pub fn run_scenario_stress(
     failure_clusters.sort_by(|a, b| b.count.cmp(&a.count));
 
     // round_latencies 已含成功与失败全部轮次（失败明细另行截断存储）
-    let mut all_latencies = round_latencies;
-    let min_latency_ms = all_latencies.iter().copied().min().unwrap_or(0);
-    let max_latency_ms = all_latencies.iter().copied().max().unwrap_or(0);
-    let avg_latency_ms = if all_latencies.is_empty() {
-        0.0
-    } else {
-        all_latencies.iter().sum::<u64>() as f64 / all_latencies.len() as f64
-    };
-    let p95_latency_ms = percentile(&mut all_latencies, 0.95);
+    let min_latency_ms = round_latencies.min();
+    let max_latency_ms = round_latencies.max();
+    let avg_latency_ms = round_latencies.avg();
+    let p95_latency_ms = round_latencies.p95();
 
     // 时长模式（iterations==0）下 planned 取实际完成轮数，避免
     // 时间到/取消时 planned 比 completed 多算一轮。
@@ -721,6 +781,22 @@ mod tests {
     }
 
     #[test]
+    fn long_run_latency_histogram_keeps_counts_and_tail() {
+        let mut values = Latencies::default();
+        for _ in 0..95_000 {
+            values.push(20);
+        }
+        for _ in 0..5_000 {
+            values.push(500);
+        }
+        assert_eq!(values.bins.len(), 2);
+        assert_eq!(values.p95(), 20);
+        assert_eq!(values.avg(), 44.0);
+        values.push(500);
+        assert_eq!(values.p95(), 500);
+    }
+
+    #[test]
     fn counts_successes_and_failures() {
         let mut exec = MockExec {
             outcomes: VecDeque::from(vec![
@@ -769,6 +845,29 @@ mod tests {
         .unwrap();
         assert_eq!(report.completed, 1);
         assert!(report.cancelled);
+    }
+
+    #[test]
+    fn transport_loss_stops_even_when_continue_is_selected() {
+        for code in ["DISCONNECTED", "TIMEOUT", "OVERFLOW", "CANCELLED"] {
+            let mut exec = MockExec {
+                outcomes: VecDeque::from([AtOutcome {
+                    lines: vec![],
+                    final_code: code.into(),
+                }]),
+            };
+            let r =
+                run_stress_controlled(&config(100), &mut exec, &mut |_, _, _| {}, &mut || false)
+                    .unwrap();
+            if code == "CANCELLED" {
+                assert!(r.cancelled);
+                assert_eq!(r.completed, 0);
+            } else {
+                assert!(r.stopped_on_failure);
+                assert_eq!(r.failed, 1);
+                assert_eq!(r.completed, 1);
+            }
+        }
     }
 
     #[test]

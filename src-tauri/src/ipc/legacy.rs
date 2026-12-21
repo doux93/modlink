@@ -20,7 +20,7 @@ pub fn save_text_file(path: String, content: String) -> Result<(), String> {
         return Err("导出内容超过 20 MiB 限制".into());
     }
     let path = validate_output_path(&path, &["txt", "log", "html"])?;
-    std::fs::write(path, content).map_err(|e| format!("写入失败: {e}"))
+    crate::atomic_file::write(&path, content.as_bytes())
 }
 
 static QUICK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -51,22 +51,23 @@ pub fn export_legacy(path: String, data: QuickCmdsFile) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn export_session_log(
+pub async fn export_session_log(
     manager: State<'_, SerialManager>,
     port: String,
     session_generation: u64,
     path: String,
 ) -> Result<usize, String> {
     let path = validate_output_path(&path, &["txt", "log"])?;
-    let frames = manager
-        .get_generation(&port, session_generation)?
-        .history_snapshot();
-    let mut output = String::new();
-    for frame in &frames {
-        let direction = if frame.dir == "tx" { ">>" } else { "<<" };
-        let data = frame.hex.as_deref().unwrap_or(&frame.text);
-        output.push_str(&format!("[{}] {} {}\n", frame.ts, direction, data));
-    }
-    std::fs::write(path, output).map_err(|e| format!("写入失败: {e}"))?;
-    Ok(frames.len())
+    let session = manager.get_generation(&port, session_generation)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let frames = session.history_snapshot();
+        let mut output = String::new();
+        for frame in &frames {
+            output.push_str(&crate::core::recording::format_line(frame));
+        }
+        crate::atomic_file::write(&path, output.as_bytes())?;
+        Ok(frames.len())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

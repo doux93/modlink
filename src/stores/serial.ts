@@ -43,6 +43,8 @@ export const useSerialStore = defineStore("serial", {
     selPort: "" as string,
     baud: 115200,
     framesByPort: {} as Record<string, Frame[]>,
+    previousLog: null as { port: string; generation: number; frames: Frame[] } | null,
+    recordLogs: false,
     listening: false,
     quickCmds: null as QuickCmdsFile | null,
     quickLoaded: false, quickLoading: false, quickSaving: false, quickClosing: false, quickGuardReady: false,
@@ -96,9 +98,10 @@ export const useSerialStore = defineStore("serial", {
           const events = await eventsFor(this);
           events.beginInit();
           try {
-            unlisteners.push(await listen<Frame[]>("serial://frames", (e) => e.payload.forEach(events.receive)));
+            unlisteners.push(await listen<Frame[]>("serial://frames", (e) => events.receiveBatch(e.payload)));
             unlisteners.push(await listen<Frame>("serial://frame", (e) => events.receive(e.payload)));
             unlisteners.push(await listen<SerialError>("serial://error", (e) => events.receive(e.payload)));
+            unlisteners.push(await listen<string>("serial://warning", (event) => { this.lastError = event.payload; }));
             await Promise.all([this.refreshPorts(), this.loadKnowledge()]);
             const open = await invoke<OpenPortInfo[]>("open_serial_ports");
             for (const p of open) {
@@ -171,7 +174,9 @@ export const useSerialStore = defineStore("serial", {
       const events = await eventsFor(this);
       events.beginOpen(port);
       try {
-        const opened = await invoke<OpenPortInfo>("open_serial", { port, baud });
+        const opened = await invoke<OpenPortInfo>("open_serial", { port, baud, ...(this.recordLogs ? { recordLogs: true } : {}) });
+        const old = this.framesByPort[port];
+        if (old?.length) this.previousLog = { port, generation: old[0].generation, frames: old };
         this.sessions = this.sessions.filter(session => session.port !== port);
         this.sessions.push({ port, baud: opened.baud, generation: opened.generation, connected: true, profileId, firmware: "" });
         this.framesByPort[port] = [];

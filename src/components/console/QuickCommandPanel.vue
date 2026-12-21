@@ -168,16 +168,20 @@ function exportIni() {
   });
 }
 
+const sending = ref(new Set<number>());
 async function sendQuick(c: QuickCommand) {
   if (!connected.value) {
     message.warning("请先连接串口");
     return;
   }
+  const generation = store.activeSession?.generation;
+  if (!generation || sending.value.has(generation)) return;
+  sending.value.add(generation);
   try {
     await store.write(c.text, c.format === "hex", c.append_newline, "quick_command");
   } catch (error) {
     message.error(`发送失败：${error}`);
-  }
+  } finally { sending.value.delete(generation); }
 }
 
 async function sendSelected(loop: boolean) {
@@ -263,7 +267,7 @@ async function sendSelected(loop: boolean) {
               删除这条指令？
             </n-popconfirm>
           </span>
-          <n-button size="tiny" secondary type="primary" :disabled="!connected" @click="sendQuick(c)">发送</n-button>
+          <n-button size="tiny" secondary type="primary" :disabled="!connected || sending.has(store.activeSession?.generation ?? 0)" @click="sendQuick(c)">发送</n-button>
         </div>
         <n-button size="tiny" dashed block class="mt-6" @click="openEdit(-1)">
           ＋ 新增指令

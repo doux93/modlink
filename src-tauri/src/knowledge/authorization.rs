@@ -413,7 +413,7 @@ pub(crate) fn prepare_authorized_flow(
 
     for step in &mut flow.steps {
         let original_send = std::mem::take(&mut step.send);
-        let had_send = !original_send.is_empty();
+        let planned = original_send.len();
         for raw in original_send {
             let decision = decisions
                 .next()
@@ -441,7 +441,9 @@ pub(crate) fn prepare_authorized_flow(
         }
 
         // 保留原步骤 id 和位置，使前端计划步骤、实时事件与最终报告始终一一对应。
-        if step.optional && had_send && step.send.is_empty() {
+        if step.optional && step.send.len() < planned {
+            // A partial identity query must not certify every planned field.
+            step.send.clear();
             step.parse = None;
             step.retry = None;
             step.expect_urc = None;

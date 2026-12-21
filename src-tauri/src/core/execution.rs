@@ -431,15 +431,7 @@ fn cap_results(mut results: Vec<AtResult>) -> (Vec<AtResult>, bool) {
     (results, truncated)
 }
 
-/// 轮询取消标志，用于 tokio::select! 中可中断等待。公共版本供 lib.rs 复用。
-pub async fn wait_cancel(cancel: &Arc<AtomicBool>) {
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-}
+pub use super::cancellation::wait_cancel;
 
 pub struct ExecutionDispatcher;
 
@@ -587,10 +579,18 @@ impl ExecutionDispatcher {
                 break;
             }
             let result = session
-                .send_at_locked(app, step.cmd.trim(), step.timeout_ms.clamp(100, 120_000))
+                .send_at_locked(
+                    app,
+                    step.cmd.trim(),
+                    step.timeout_ms.clamp(100, 120_000),
+                    cancel,
+                )
                 .await?;
             let failed = result.final_code != "OK";
-            let channel_lost = matches!(result.final_code.as_str(), "TIMEOUT" | "DISCONNECTED");
+            let channel_lost = matches!(
+                result.final_code.as_str(),
+                "TIMEOUT" | "DISCONNECTED" | "OVERFLOW"
+            );
             results.push(result);
             // 指令完成后立即复查取消：用户在单条指令执行期间点停止也能及时收敛
             if cancel.load(Ordering::Relaxed) {
@@ -645,7 +645,10 @@ pub fn classify_at_command(cmd: &str) -> ExecutionRisk {
     const READ_ONLY_COMMANDS: &[&str] = &[
         "AT", "ATI", "AT+CSQ", "AT+CGMM", "AT+CGMR", "AT+CGSN", "AT+CIMI",
     ];
-    if upper.ends_with('?') || READ_ONLY_COMMANDS.contains(&upper.as_str()) {
+    if modulink_core::diag::is_address_query(&upper)
+        || upper.ends_with('?')
+        || READ_ONLY_COMMANDS.contains(&upper.as_str())
+    {
         ExecutionRisk::ReadOnly
     } else {
         ExecutionRisk::StateChange

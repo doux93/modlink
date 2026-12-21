@@ -94,6 +94,7 @@ pub async fn run_stress_test(
             session,
             _exclusive: exclusive,
             armed_urc: None,
+            cancel: cancel.clone(),
         };
         let mut last_emit = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_millis(100))
@@ -230,7 +231,13 @@ pub async fn run_scenario_stress_test(
         flow
     };
     let snapshot = KnowledgeSnapshot::capture(&knowledge, profile_id.as_deref());
-    let flow = authorize_flow_execution(
+    let session = manager.get_generation(&port, session_generation)?;
+    let cancel = tasks.register(run_id.clone(), ExecutionKind::ScenarioStress)?;
+    {
+        let mut active = runs.0.lock();
+        active.insert(run_id.clone(), cancel.clone());
+    }
+    let authorization = authorize_flow_execution(
         paths.inner().clone(),
         manual_state.inner().clone(),
         pack_cache.inner().clone(),
@@ -239,14 +246,22 @@ pub async fn run_scenario_stress_test(
         port.clone(),
         allow_unverified.unwrap_or(false),
         config.recovery_commands.clone().unwrap_or_default(),
-    )
-    .await?;
-    let session = manager.get_generation(&port, session_generation)?;
-    let cancel = tasks.register(run_id.clone(), ExecutionKind::ScenarioStress)?;
-    {
-        let mut active = runs.0.lock();
-        active.insert(run_id.clone(), cancel.clone());
-    }
+    );
+    // Register before the first await so a stop during verification cannot
+    // disappear or send the first command after the user has cancelled.
+    let authorized = tokio::select! {
+        biased;
+        _ = wait_cancel(&cancel) => Err("CANCELLED".to_string()),
+        result = authorization => result,
+    };
+    let flow = match authorized {
+        Ok(flow) => flow,
+        Err(error) => {
+            runs.0.lock().remove(&run_id);
+            tasks.unregister(&run_id);
+            return Err(error);
+        }
+    };
     let trace = ExecutionTrace::start(
         &app,
         run_id.clone(),
@@ -287,6 +302,7 @@ pub async fn run_scenario_stress_test(
             session,
             _exclusive: exclusive,
             armed_urc: None,
+            cancel: cancel.clone(),
         };
         // 长稳模式轮次极快时，每轮一次 IPC 会压垮前端。以 120ms 为节流窗口：
         // 期间到达的轮次被丢弃（相当于源头降采样），趋势图只需代表性采样点。

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { NButton, NInput, NModal, NSelect, useMessage } from "naive-ui";
+import { NButton, NCheckbox, NInput, NModal, NSelect, useMessage } from "naive-ui";
 import { useSerialStore } from "../stores/serial";
 import { useWorkspace } from "../composables/useWorkspace";
 
@@ -54,13 +54,22 @@ async function connect() {
   try {
     store.baud = baud.value; store.selPort = targetPort; store.lastError = "";
     if (reconnectingGroup.value) {
+      const group = reconnectingGroup.value;
+      const log = store.sessions.find(s => s.port === group.logPort);
       await store.openSession(targetPort);
-      if (name.value.trim()) reconnectingGroup.value.name = name.value.trim();
+      if (name.value.trim()) group.name = name.value.trim();
+      if (log && !log.connected && store.sessions.includes(log)) {
+        try { await store.openPort(log.port, log.baud, ""); }
+        catch (e) { store.lastError = `日志口 ${log.port} 重连失败：${e}`; }
+      }
     } else if (name.value.trim() || (advanced.value && logPort.value)) {
       if (store.sessions.some((s) => s.port === targetPort && !s.connected)) await store.closeSession(targetPort);
       await store.createDeviceGroup(name.value.trim(), targetPort, baud.value, advanced.value ? logPort.value || "" : "", logBaud.value);
     } else {
       await store.openSession(targetPort);
+    }
+    if (!store.sessions.some(s => s.port === targetPort && s.connected)) {
+      throw new Error(store.lastError || "打开期间设备已断开");
     }
     connectionOpen.value = false;
     message.success(`已连接 ${targetPort}，正在识别型号`);
@@ -101,6 +110,8 @@ function setOpen(open: boolean) { if (!busy.value) connectionOpen.value = open; 
       </div>
       <div class="field"><label for="connect-log-baud">日志串口波特率</label><input id="connect-log-baud" v-model.number="logBaud" type="number" min="1" max="4000000" step="1" :disabled="busy" /></div>
     </details>
+    <n-checkbox v-model:checked="store.recordLogs" :disabled="busy">为新连接自动保存日志到本机</n-checkbox>
+    <p class="hint">日志可能含设备标识、指令和密钥。每次连接保留最近 8 卷，每卷约 8 MiB，在日志分析页可打开目录。重启软件后默认关闭。</p>
     <p v-if="error" role="alert" class="error">{{ error }}</p>
     <template #footer><div class="actions"><n-button :disabled="busy" @click="setOpen(false)">取消</n-button><n-button type="primary" :disabled="!canConnect || refreshing" :loading="busy" @click="connect">连接并识别</n-button></div></template>
   </n-modal>

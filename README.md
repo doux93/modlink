@@ -77,3 +77,7 @@ AI 网络取消与桌面验收流程见 [第三轮优化说明](docs/desktop-val
   保留 `data/`，双击 `modulink-studio.exe`；需要 Windows x64 与 WebView2 Runtime。
   这是未签名的 debug 测试包，尚未完成真机验收，不是正式安装包。
   同次运行的 `windows-desktop-smoke` artifact 包含页面截图及检查结果；产物保留 14 天。
+
+## 串口稳定性回归
+
+Linux 下执行 `cargo test --locked --manifest-path tests/serial_pty/Cargo.toml`，使用虚拟终端运行生产串口代码，覆盖 100 次关闭重开、四口并发、半包、断开、取消和迟到回复。Windows 实机验收见 [0.2.0 测试清单](docs/stability-0.2.0-beta.1.md)。

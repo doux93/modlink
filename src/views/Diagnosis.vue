@@ -246,7 +246,7 @@ function confirmUnverifiedFlow(): Promise<boolean> {
     };
     dialog.warning({
       title: "该流程未经实机复核",
-      content: "此流程由手册示例自动转换，参数可能需要按现场环境调整。继续后仅允许绕过手册证据不足；无效指令、当前型号限制和实测能力限制仍会被后端拦截。",
+      content: "此流程可能改变设备状态或触发联网，请先检查目标设备和现场参数。继续后仅允许绕过手册证据不足；无效指令、当前型号限制和实测能力限制仍会被后端拦截。",
       positiveText: "确认并运行",
       negativeText: "取消",
       onPositiveClick: () => done(true),
@@ -313,7 +313,8 @@ function retest() {
 
 async function cancel() {
   if (!running.value || !runId.value) return;
-  await invoke("cancel_diagnostic", { runId: runId.value });
+  try { await invoke("cancel_diagnostic", { runId: runId.value }); }
+  catch (e) { message.error(String(e)); }
 }
 
 function toggle(id: string) {

@@ -3,7 +3,9 @@
 //! 数据流：串口字节 → 行组装（半包超时冲刷）→ Frame 分类（tx/rx/final/urc/raw）
 //! → (1) 批量 emit 到前端 `serial://frames`；(2) 若有挂起的 AT 命令则同时路由给它收集。
 
+use super::recording::Recording;
 use modulink_core::at_protocol::{classify_final, decode_hex, is_likely_urc};
+use modulink_core::framing::LineDecoder;
 use modulink_core::response_slot::ResponseSlot;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -13,6 +15,31 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
+use tokio::sync::oneshot;
+
+#[derive(Default)]
+struct History {
+    frames: VecDeque<Frame>,
+    bytes: usize,
+    recorder: Option<Recording>,
+}
+impl History {
+    fn push(&mut self, frame: Frame) {
+        if let Some(recorder) = &self.recorder {
+            recorder.record(&frame);
+        }
+        let cost = |f: &Frame| f.text.len() + f.hex.as_ref().map_or(0, String::len);
+        self.bytes += cost(&frame);
+        self.frames.push_back(frame);
+        while self.frames.len() > MAX_HISTORY_FRAMES || self.bytes > 32 * 1024 * 1024 {
+            if let Some(first) = self.frames.pop_front() {
+                self.bytes -= cost(&first);
+            } else {
+                break;
+            }
+        }
+    }
+}
 
 static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 static URC_WAITER_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -87,7 +114,8 @@ fn make_frame(
 struct PendingCommand {
     request: String,
     lines: Vec<String>,
-    tx_done: mpsc::Sender<AtResult>,
+    tx_done: oneshot::Sender<AtResult>,
+    bytes: usize,
     started: Instant,
 }
 
@@ -102,17 +130,19 @@ pub struct Session {
     pub port_name: String,
     pub baud: u32,
     pub generation: u64,
-    writer: Mutex<Box<dyn serialport::SerialPort>>,
+    writer: Mutex<Option<Box<dyn serialport::SerialPort>>>,
+    reader: Mutex<Option<std::thread::JoinHandle<()>>>,
     pending: Arc<Mutex<ResponseSlot<PendingCommand>>>,
     /// AT 命令队列互斥：同一时刻只允许一个来源在等待响应
     at_queue: Arc<tokio::sync::Mutex<()>>,
     stop: Arc<AtomicBool>,
-    history: Arc<Mutex<VecDeque<Frame>>>,
+    history: Arc<Mutex<History>>,
     urc_waiters: Arc<Mutex<Vec<UrcWaiter>>>,
 }
 
+#[derive(Clone)]
 pub struct SerialManager {
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
 }
 
 // Caller holds the manager lock across validation and removal.
@@ -157,7 +187,7 @@ mod close_tests {
 impl Default for SerialManager {
     fn default() -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -189,10 +219,15 @@ impl SerialManager {
         app: tauri::AppHandle,
         port_name: &str,
         baud: u32,
+        log_dir: Option<&std::path::Path>,
     ) -> Result<OpenPortInfo, String> {
+        if !(1..=4_000_000).contains(&baud) {
+            return Err("波特率必须在 1–4000000 之间".into());
+        }
         let mut sessions = self.sessions.lock();
         if let Some(existing) = sessions.get(port_name) {
             if existing.stop.load(Ordering::Relaxed) {
+                existing.shutdown();
                 sessions.remove(port_name);
             } else {
                 return Err(format!("{port_name} 已打开"));
@@ -206,37 +241,47 @@ impl SerialManager {
 
         let stop = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(Mutex::new(ResponseSlot::default()));
-        let history = Arc::new(Mutex::new(VecDeque::new()));
-        let urc_waiters: Arc<Mutex<Vec<UrcWaiter>>> = Arc::new(Mutex::new(Vec::new()));
         let generation = SESSION_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let recorder = log_dir
+            .map(|dir| Recording::start(&app, dir, port_name, generation))
+            .transpose()?;
+        let history = Arc::new(Mutex::new(History {
+            recorder,
+            ..History::default()
+        }));
+        let urc_waiters: Arc<Mutex<Vec<UrcWaiter>>> = Arc::new(Mutex::new(Vec::new()));
         let session = Arc::new(Session {
             port_name: port_name.to_string(),
             baud,
             generation,
-            writer: Mutex::new(writer),
+            writer: Mutex::new(Some(writer)),
+            reader: Mutex::new(None),
             pending: pending.clone(),
             at_queue: Arc::new(tokio::sync::Mutex::new(())),
             stop: stop.clone(),
             history: history.clone(),
             urc_waiters: urc_waiters.clone(),
         });
-        sessions.insert(port_name.to_string(), session);
-        drop(sessions);
 
         // 读线程
         let pn = port_name.to_string();
-        std::thread::spawn(move || {
-            reader_loop(
-                app,
-                port,
-                pn,
-                generation,
-                pending,
-                stop,
-                history,
-                urc_waiters,
-            )
-        });
+        let handle = std::thread::Builder::new()
+            .name("serial-reader".into())
+            .spawn(move || {
+                reader_loop(
+                    app,
+                    port,
+                    pn,
+                    generation,
+                    pending,
+                    stop,
+                    history,
+                    urc_waiters,
+                )
+            })
+            .map_err(|e| format!("启动串口接收失败：{e}"))?;
+        *session.reader.lock() = Some(handle);
+        sessions.insert(port_name.to_string(), session);
         Ok(OpenPortInfo {
             port: port_name.to_string(),
             baud,
@@ -256,8 +301,7 @@ impl SerialManager {
     fn close_matching(&self, port_name: &str, generation: Option<u64>) -> Result<(), String> {
         let mut sessions = self.sessions.lock();
         if let Some(s) = take_session(&mut sessions, port_name, generation, |s| s.generation)? {
-            s.stop.store(true, Ordering::Relaxed);
-            finish_pending(&s.pending, "DISCONNECTED");
+            s.shutdown();
         }
         Ok(())
     }
@@ -266,6 +310,7 @@ impl SerialManager {
         let mut sessions = self.sessions.lock();
         match sessions.get(port_name).cloned() {
             Some(session) if session.stop.load(Ordering::Relaxed) => {
+                session.shutdown();
                 sessions.remove(port_name);
                 Err(format!("{port_name} 未打开"))
             }
@@ -300,6 +345,23 @@ impl SerialManager {
 }
 
 impl Session {
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.writer.lock().take();
+        finish_pending(&self.pending, "DISCONNECTED");
+        self.urc_waiters.lock().clear();
+        // The reader owns a cloned OS handle. Windows cannot reopen this COM
+        // port until both handles have been dropped.
+        if let Some(reader) = self.reader.lock().take() {
+            let _ = reader.join();
+        }
+        self.history.lock().recorder.take();
+    }
+
+    pub fn channel_lost(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || self.pending.lock().is_draining()
+    }
+
     /// 裸写（控制台手动发送、快捷指令用）。
     pub async fn write_raw(
         &self,
@@ -324,7 +386,7 @@ impl Session {
         }
         if self.pending.lock().is_draining() {
             return Err(
-                "上条指令已超时，等待终结响应后才能继续发送；持续无响应时请复位设备后重连".into(),
+                "上条指令已超时、取消或超限，等待终结响应后才能继续发送；持续无响应时请复位设备后重连".into(),
             );
         }
         let bytes = if is_hex {
@@ -336,7 +398,11 @@ impl Session {
             }
             b
         };
-        if let Err(e) = self.writer.lock().write_all(&bytes) {
+        let result = {
+            let mut writer = self.writer.lock();
+            writer.as_mut().ok_or("设备会话已关闭")?.write_all(&bytes)
+        };
+        if let Err(e) = result {
             let error = format!("写入失败，设备可能已断开: {e}");
             self.stop.store(true, Ordering::Relaxed);
             let _ = app.emit(
@@ -371,8 +437,17 @@ impl Session {
         app: &tauri::AppHandle,
         cmd: &str,
         timeout_ms: u64,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<AtResult, String> {
-        let (tx_done, rx_done) = mpsc::channel::<AtResult>();
+        let (tx_done, mut rx_done) = oneshot::channel::<AtResult>();
+        if cancel.load(Ordering::Acquire) {
+            return Ok(AtResult {
+                request: cmd.into(),
+                lines: vec![],
+                final_code: "CANCELLED".into(),
+                elapsed_ms: 0,
+            });
+        }
         {
             let mut p = self.pending.lock();
             if self.stop.load(Ordering::Relaxed) {
@@ -382,6 +457,7 @@ impl Session {
                 request: cmd.to_string(),
                 lines: Vec::new(),
                 tx_done,
+                bytes: 0,
                 started: Instant::now(),
             })
             .map_err(str::to_string)?;
@@ -392,39 +468,30 @@ impl Session {
         }
 
         let started = Instant::now();
-        let result = tokio::task::spawn_blocking(move || {
-            let result =
-                rx_done.recv_timeout(Duration::from_millis(timeout_ms.clamp(100, 120_000)));
-            (result, rx_done)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let (result, rx_done) = result;
-        match result {
-            Ok(r) => Ok(r),
-            Err(_) => {
-                // 超时: 取走挂起状态, 返回已收集的行
-                let taken = self.pending.lock().timeout();
-                // The reader sends while holding this lock. If it won the race,
-                // return the already-delivered result instead of a false timeout.
-                if taken.is_none() {
-                    if let Ok(completed) = rx_done.try_recv() {
-                        return Ok(completed);
-                    }
-                }
-                Ok(AtResult {
-                    request: cmd.to_string(),
-                    lines: taken.map(|p| p.lines).unwrap_or_default(),
-                    final_code: "TIMEOUT".into(),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                })
+        // Cancellation cannot retract bytes already sent. Quarantine their
+        // eventual terminal reply exactly as for a timeout.
+        let reason = tokio::select! {
+            biased;
+            result = &mut rx_done => return result.map_err(|_| "串口响应通道已关闭".to_string()),
+            _ = super::execution::wait_cancel(cancel) => "CANCELLED",
+            _ = tokio::time::sleep(Duration::from_millis(timeout_ms.clamp(100,120_000))) => "TIMEOUT",
+        };
+        let taken = self.pending.lock().timeout();
+        if taken.is_none() {
+            if let Ok(completed) = rx_done.try_recv() {
+                return Ok(completed);
             }
         }
+        Ok(AtResult {
+            request: cmd.to_string(),
+            lines: taken.map(|p| p.lines).unwrap_or_default(),
+            final_code: reason.into(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
     }
 
     pub fn history_snapshot(&self) -> Vec<Frame> {
-        self.history.lock().iter().cloned().collect()
+        self.history.lock().frames.iter().cloned().collect()
     }
 
     /// 预注册 URC 等待器，返回 (id, 接收端)。在发送 AT 指令前调用，避免
@@ -455,11 +522,11 @@ fn reader_loop(
     generation: u64,
     pending: Arc<Mutex<ResponseSlot<PendingCommand>>>,
     stop: Arc<AtomicBool>,
-    history: Arc<Mutex<VecDeque<Frame>>>,
+    history: Arc<Mutex<History>>,
     urc_waiters: Arc<Mutex<Vec<UrcWaiter>>>,
 ) {
     let mut buf = [0u8; 4096];
-    let mut acc: Vec<u8> = Vec::new();
+    let mut decoder = LineDecoder::default();
     let mut last_rx = Instant::now();
     const PARTIAL_FLUSH_MS: u64 = 300;
     let mut event_batch: Vec<Frame> = Vec::new();
@@ -470,33 +537,40 @@ fn reader_loop(
             break;
         }
         match port.read(&mut buf) {
-            Ok(0) => {}
-            Ok(n) => {
-                acc.extend_from_slice(&buf[..n]);
+            Ok(n) if n > 0 => {
                 last_rx = Instant::now();
-                // 逐行切分
-                while let Some(pos) = acc.iter().position(|&b| b == b'\n' || b == b'\r') {
-                    let line_bytes: Vec<u8> = acc.drain(..=pos).collect();
-                    let line = String::from_utf8_lossy(&line_bytes)
-                        .trim_end_matches(['\r', '\n'])
-                        .to_string();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let frame = route_line(&port_name, generation, line, &pending);
+                decoder.push(&buf[..n], |line| {
+                    let frame = match line {
+                        Ok(text) => route_line(&port_name, generation, text, &pending),
+                        Err(()) => {
+                            overflow(&mut pending.lock());
+                            make_frame(
+                                &port_name,
+                                generation,
+                                "rx",
+                                "raw",
+                                "[单行超过 64 KiB，已丢弃]".into(),
+                                None,
+                            )
+                        }
+                    };
                     notify_urc_waiters(&urc_waiters, &frame);
                     record_frame(&history, frame.clone());
                     event_batch.push(frame);
-                }
+                    if event_batch.len() >= EVENT_BATCH_SIZE {
+                        flush_event_batch(&app, &mut event_batch, &mut last_emit, true);
+                    }
+                });
                 flush_event_batch(&app, &mut event_batch, &mut last_emit, false);
             }
+            Ok(_) => {
+                flush_event_batch(&app, &mut event_batch, &mut last_emit, true);
+                std::thread::sleep(Duration::from_millis(2));
+            }
             Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                // 半包超时冲刷（如无换行的提示符 ">"）
-                if !acc.is_empty() && last_rx.elapsed() > Duration::from_millis(PARTIAL_FLUSH_MS) {
-                    let line = String::from_utf8_lossy(&acc).to_string();
-                    acc.clear();
-                    if !line.trim().is_empty() {
-                        let frame = route_line(&port_name, generation, line, &pending);
+                if last_rx.elapsed() > Duration::from_millis(PARTIAL_FLUSH_MS) {
+                    if let Some(prompt) = decoder.prompt() {
+                        let frame = route_line(&port_name, generation, prompt, &pending);
                         notify_urc_waiters(&urc_waiters, &frame);
                         record_frame(&history, frame.clone());
                         event_batch.push(frame);
@@ -507,14 +581,9 @@ fn reader_loop(
             Err(_) => {
                 // 设备拔出等致命错误
                 stop.store(true, Ordering::Relaxed);
-                if let Some(p) = pending.lock().finish() {
-                    let _ = p.tx_done.send(AtResult {
-                        request: p.request,
-                        lines: p.lines,
-                        final_code: "DISCONNECTED".into(),
-                        elapsed_ms: p.started.elapsed().as_millis() as u64,
-                    });
-                }
+                finish_pending(&pending, "DISCONNECTED");
+                urc_waiters.lock().clear();
+                flush_event_batch(&app, &mut event_batch, &mut last_emit, true);
                 let _ = app.emit(
                     "serial://error",
                     serde_json::json!({ "port": port_name, "generation": generation, "error": "读串口失败，设备可能已断开" }),
@@ -523,7 +592,24 @@ fn reader_loop(
             }
         }
     }
+    if let Some(text) = decoder.tail() {
+        let frame = make_frame(&port_name, generation, "rx", "raw", text, None);
+        record_frame(&history, frame.clone());
+        event_batch.push(frame);
+    }
     flush_event_batch(&app, &mut event_batch, &mut last_emit, true);
+    history.lock().recorder.take();
+}
+
+fn overflow(slot: &mut ResponseSlot<PendingCommand>) {
+    if let Some(p) = slot.timeout() {
+        let _ = p.tx_done.send(AtResult {
+            request: p.request,
+            lines: p.lines,
+            final_code: "OVERFLOW".into(),
+            elapsed_ms: p.started.elapsed().as_millis() as u64,
+        });
+    }
 }
 
 fn route_line(
@@ -543,19 +629,24 @@ fn route_line(
                 kind = "echo";
             } else if let Some(fc) = &final_code {
                 kind = "final";
+                let p = guard.finish().expect("pending command held under lock");
                 let result = AtResult {
-                    request: p.request.clone(),
-                    lines: p.lines.clone(),
+                    request: p.request,
+                    lines: p.lines,
                     final_code: fc.clone(),
                     elapsed_ms: p.started.elapsed().as_millis() as u64,
                 };
                 let _ = p.tx_done.send(result);
-                guard.finish();
             } else if is_likely_urc(&p.request, &line) {
                 kind = "urc";
             } else {
                 kind = "response";
-                p.lines.push(line.clone());
+                p.bytes += line.len();
+                if p.bytes > 1024 * 1024 || p.lines.len() >= 4096 {
+                    overflow(&mut guard);
+                } else {
+                    p.lines.push(line.clone());
+                }
             }
         } else if final_code.is_some() {
             guard.finish(); // consume the timed-out command's late final
@@ -599,12 +690,8 @@ fn finish_pending(pending: &Arc<Mutex<ResponseSlot<PendingCommand>>>, final_code
     }
 }
 
-fn record_frame(history: &Arc<Mutex<VecDeque<Frame>>>, frame: Frame) {
-    let mut history = history.lock();
-    history.push_back(frame);
-    while history.len() > MAX_HISTORY_FRAMES {
-        history.pop_front();
-    }
+fn record_frame(history: &Arc<Mutex<History>>, frame: Frame) {
+    history.lock().push(frame);
 }
 
 fn emit_frames(app: &tauri::AppHandle, frames: &[Frame]) {
@@ -635,6 +722,32 @@ fn flush_event_batch(
 #[cfg(test)]
 mod event_contract_tests {
     use super::*;
+    #[test]
+    fn overflow_quarantines_late_reply_and_keeps_next_command_clean() {
+        let pending = Arc::new(Mutex::new(ResponseSlot::default()));
+        let begin = || {
+            let (tx_done, rx) = oneshot::channel();
+            pending
+                .lock()
+                .begin(PendingCommand {
+                    request: "AT".into(),
+                    lines: vec![],
+                    tx_done,
+                    bytes: 0,
+                    started: Instant::now(),
+                })
+                .map(|_| rx)
+        };
+        let mut first = begin().unwrap();
+        route_line("COM3", 7, "x".repeat(1024 * 1024 + 1), &pending);
+        assert_eq!(first.try_recv().unwrap().final_code, "OVERFLOW");
+        assert!(begin().is_err());
+        route_line("COM3", 7, "OK".into(), &pending);
+        let mut second = begin().unwrap();
+        finish_pending(&pending, "DISCONNECTED");
+        assert_eq!(second.try_recv().unwrap().final_code, "DISCONNECTED");
+    }
+
     #[test]
     fn transmitted_and_received_frames_keep_their_connection_generation() {
         let tx = make_frame("COM3", 7, "tx", "tx", "AT".into(), None);
