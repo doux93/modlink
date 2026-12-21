@@ -7,7 +7,8 @@ import {
   NSelect,
   useMessage,
 } from "naive-ui";
-import { ref, computed, onMounted, onActivated } from "vue";
+import { timeRange } from "../utils/consoleFrames";
+import { ref, computed, onMounted, onActivated, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { ChevronDown, ChevronRight } from "@lucide/vue";
@@ -21,6 +22,26 @@ const execStore = useExecutionStore();
 const message = useMessage();
 
 const report = ref<LogAnalysisReport | null>(null);
+const query = ref("");
+const severity = ref("");
+const from = ref("");
+const to = ref("");
+const anomalyLimit = ref(100);
+const eventLimit = ref(100);
+const matcher = computed(() => {
+  const keyword = query.value.trim().toLowerCase();
+  const range = timeRange(from.value, to.value);
+  return (ts: number, level: string, content: string[]) =>
+    (!severity.value || severity.value === level)
+    && ((!from.value && !to.value) || (!!ts && range(new Date(ts).toTimeString().slice(0, 8))))
+    && (!keyword || content.some(part => part.toLowerCase().includes(keyword)));
+});
+const anomalies = computed(() => (report.value?.at?.anomalies ?? []).map((a,i) => ({a,i}))
+  .filter(({a}) => matcher.value(a.timestamp, a.error_code?.severity ?? "error", [a.request, a.final_code, a.error_code?.meaning ?? "", ...a.raw_lines])));
+const events = computed(() => (report.value?.raw?.events ?? []).map((e,i) => ({e,i}))
+  .filter(({e}) => matcher.value(e.timestamp, e.severity, [e.module_name, e.message, e.raw_line])));
+watch([query, severity, from, to, report], () => { anomalyLimit.value = eventLimit.value = 100; });
+function reset() { query.value = severity.value = from.value = to.value = ""; }
 const analyzing = ref(false);
 const sourceMode = ref<"serial" | "file">("serial");
 const atPort = ref("");
@@ -68,6 +89,7 @@ async function pickFile() {
 }
 
 async function analyze() {
+  reset();
   analyzing.value = true;
   report.value = null;
   expandedAnomalies.value.clear();
@@ -154,6 +176,17 @@ function severityColor(sev: string) {
     </div>
 
     <div v-if="report" class="la-results">
+      <div class="report-filters">
+        <n-input v-model:value="query" size="small" clearable placeholder="指令、模块或错误信息" style="width: 196px" />
+        <select v-model="severity" aria-label="事件级别">
+          <option value="">全部级别</option><option value="error">错误</option><option value="warning">警告</option><option value="info">信息</option>
+        </select>
+        <label>从 <input v-model="from" type="time" step="1" /></label>
+        <label>至 <input v-model="to" type="time" step="1" /></label>
+        <n-button size="tiny" quaternary @click="reset">重置</n-button>
+        <span>匹配 {{ anomalies.length }} 条异常 · {{ events.length }} 条事件</span>
+        <span v-if="from || to">仅匹配带时间戳的记录</span>
+      </div>
       <!-- AT 口分析 -->
       <div v-if="report.at" class="section">
         <div class="section-head">
@@ -165,8 +198,8 @@ function severityColor(sev: string) {
           <div class="stat err"><b>{{ report.at.error_interactions }}</b><span>失败</span></div>
           <div class="stat ok"><b>{{ report.at.total_interactions - report.at.error_interactions }}</b><span>成功</span></div>
         </div>
-        <div v-if="report.at.anomalies.length" class="anomaly-list">
-          <div v-for="(a, i) in report.at.anomalies" :key="i" class="anomaly-card" :class="`ak-${a.kind}`">
+        <div v-if="anomalies.length" class="anomaly-list">
+          <div v-for="{a, i} in anomalies.slice(0, anomalyLimit)" :key="i" class="anomaly-card" :class="`ak-${a.kind}`">
             <div class="anomaly-head" @click="toggleAnomaly(i)">
               <span class="anomaly-idx">#{{ a.index }}</span>
               <span class="anomaly-req">{{ a.request }}</span>
@@ -189,6 +222,7 @@ function severityColor(sev: string) {
               <pre v-for="(line, li) in a.raw_lines" :key="li">{{ line }}</pre>
             </div>
           </div>
+          <n-button v-if="anomalies.length > anomalyLimit" size="small" secondary @click="anomalyLimit += 100">显示更多</n-button>
         </div>
       </div>
 
@@ -203,8 +237,8 @@ function severityColor(sev: string) {
           <div class="stat err"><b>{{ report.raw.events.filter(e => e.severity === 'error').length }}</b><span>错误事件</span></div>
           <div class="stat warn"><b>{{ report.raw.events.filter(e => e.severity === 'warning').length }}</b><span>警告事件</span></div>
         </div>
-        <div v-if="report.raw.events.length" class="event-list">
-          <div v-for="(e, i) in report.raw.events" :key="i" class="event-card" :class="`ev-${e.severity}`">
+        <div v-if="events.length" class="event-list">
+          <div v-for="{e, i} in events.slice(0, eventLimit)" :key="i" class="event-card" :class="`ev-${e.severity}`">
             <div class="event-head" @click="toggleEvent(i)">
               <span class="event-module">{{ e.module_name }}</span>
               <span class="event-level" :style="{ color: severityColor(e.severity) }">{{ e.level.toUpperCase() }}</span>
@@ -218,6 +252,7 @@ function severityColor(sev: string) {
               <pre>{{ e.raw_line }}</pre>
             </div>
           </div>
+          <n-button v-if="events.length > eventLimit" size="small" secondary @click="eventLimit += 100">显示更多</n-button>
         </div>
       </div>
 
@@ -229,7 +264,11 @@ function severityColor(sev: string) {
 
 <style scoped>
 .log-analysis { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 16px 20px; max-width: 980px; }
-.la-head { margin-bottom: 16px; }
+.report-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px; border-radius: 8px; background: var(--surface-raised); color: var(--text-secondary); font-size: 12px; }
+.report-filters select, .report-filters input { color: var(--text-primary); background: var(--surface-raised); border: 1px solid var(--border-default); border-radius: 6px; min-height: 28px; }
+:global([data-theme="dark"] .report-filters input) { color-scheme: dark; }
+.event-msg, .anomaly-req { overflow-wrap: anywhere; min-width: 0; }
+.la-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
 .la-head h2 { font-size: 18px; margin-bottom: 4px; color: var(--text-primary); }
 .sub { font-size: 13px; color: var(--text-secondary); }
 .la-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }

@@ -52,6 +52,7 @@ const EVENT_BATCH_MS: u64 = 25;
 pub struct PortInfo {
     pub name: String,
     pub description: String,
+    pub usb_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -207,6 +208,12 @@ impl SerialManager {
                     _ => String::new(),
                 };
                 PortInfo {
+                    usb_model: match &p.port_type {
+                        serialport::SerialPortType::UsbPort(u) => {
+                            Some(format!("{:04x}:{:04x}", u.vid, u.pid))
+                        }
+                        _ => None,
+                    },
                     name: p.port_name,
                     description,
                 }

@@ -1,6 +1,7 @@
 export interface PortInfo {
   name: string;
   description: string;
+  usb_model?: string | null;
 }
 
 export interface OpenPortInfo {
@@ -157,6 +158,7 @@ export interface QuickCommand {
   delay_ms?: number | null;
   selected: boolean;
   note: string;
+  favorite?: boolean;
   legacy_slot?: number;
 }
 

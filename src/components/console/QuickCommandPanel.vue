@@ -14,13 +14,14 @@ import {
 } from "naive-ui";
 import { computed, onUnmounted, ref, watch } from "vue";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { Pencil, Trash2 } from "@lucide/vue";
+import { Pencil, Trash2, Star, GripVertical } from "@lucide/vue";
 import AppIcon from "../AppIcon.vue";
 import { useSerialStore } from "../../stores/serial";
 import { useExecutionStore } from "../../stores/execution";
 import { useQuickCommandRunner } from "../../composables/useQuickCommandRunner";
 import { useAsyncAction } from "../../composables/useAsyncAction";
-import type { QuickCommand, QuickCmdsFile } from "../../types";
+import { fillCommands, templateFields } from "../../utils/commandTemplates";
+import type { QuickCommand, QuickCmdsFile, ExecutionTarget } from "../../types";
 
 defineProps<{ floating?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
@@ -83,12 +84,15 @@ function saveEdit() {
     message.warning("指令内容不能为空");
     return;
   }
+  try { templateFields([editDraft.value]); }
+  catch (error) { message.warning(String(error)); return; }
   const items = store.quickCmds!.groups[activeGroup.value].items;
   if (editIdx.value >= 0) {
     items[editIdx.value] = { ...editDraft.value };
   } else {
     items.push({ ...editDraft.value });
   }
+  if (editIdx.value < 0) { query.value = ""; favorites.value = false; }
   showEdit.value = false;
   store.persistQuickCmds();
 }
@@ -99,12 +103,53 @@ function removeCmd(idx: number) {
   store.persistQuickCmds();
 }
 
+const favorites = ref(false);
+const query = ref("");
+const visible = computed(() => {
+  const search = query.value.trim().toLowerCase();
+  return (store.quickCmds?.groups[activeGroup.value]?.items ?? [])
+    .map((c, i) => ({ c, i }))
+    .filter(({ c }) => (!favorites.value || c.favorite) && (!search || (c.note + " " + c.text).toLowerCase().includes(search)));
+});
+const selected = computed(() => visible.value.filter(({ c }) => c.selected).map(({ c }) => c));
+function star(c: QuickCommand) {
+  if (editBlocked.value) return;
+  c.favorite = !c.favorite;
+  store.persistQuickCmds();
+}
+
+// Pointer capture also works when WebView2 owns native file drag events.
+const drag = ref<{ from: number; to: number }>();
+watch([activeGroup, query, favorites], () => { drag.value = undefined; });
+function beginDrag(event: PointerEvent, i: number) {
+  if (event.button !== 0 || editBlocked.value) return;
+  (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+  drag.value = { from: i, to: i };
+}
+function pointerMove(event: PointerEvent) {
+  if (!drag.value) return;
+  const row = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>("[data-command-index]");
+  drag.value.to = row ? Number(row.dataset.commandIndex) : -1;
+}
+function keyboardMove(i: number, delta: number, event: KeyboardEvent) {
+  const next = visible.value[visible.value.findIndex(row => row.i === i) + delta];
+  if (!next) return;
+  const target = (event.target as HTMLElement).closest(".quick-list");
+  moveCmd(i, next.i - i);
+  target?.querySelector<HTMLButtonElement>(`[data-command-index="${next.i}"] .grip`)?.focus();
+}
+function endDrag() {
+  const value = drag.value;
+  drag.value = undefined;
+  if (value && value.to >= 0 && value.to !== value.from) moveCmd(value.from, value.to - value.from);
+}
+
 function moveCmd(idx: number, delta: number) {
   if (editBlocked.value) return;
   const items = store.quickCmds!.groups[activeGroup.value].items;
   const to = idx + delta;
-  if (to < 0 || to >= items.length) return;
-  [items[idx], items[to]] = [items[to], items[idx]];
+  if (to < 0 || to >= items.length || idx < 0 || idx >= items.length) return;
+  items.splice(to, 0, ...items.splice(idx, 1));
   store.persistQuickCmds();
 }
 
@@ -168,39 +213,56 @@ function exportIni() {
   });
 }
 
-const sending = ref(new Set<number>());
-async function sendQuick(c: QuickCommand) {
-  if (!connected.value) {
-    message.warning("请先连接串口");
-    return;
-  }
-  const generation = store.activeSession?.generation;
-  if (!generation || sending.value.has(generation)) return;
-  sending.value.add(generation);
-  try {
-    await store.write(c.text, c.format === "hex", c.append_newline, "quick_command");
-  } catch (error) {
-    message.error(`发送失败：${error}`);
-  } finally { sending.value.delete(generation); }
+interface Plan {
+  target: ExecutionTarget;
+  items: QuickCommand[];
+  times: number;
+  interval: number;
+  batch: boolean;
+  fields: string[];
 }
-
-async function sendSelected(loop: boolean) {
-  const f = store.quickCmds;
-  if (!f || !connected.value) return;
-  const items = f.groups[activeGroup.value]?.items.filter((i) => i.selected).map((item) => ({ ...item })) ?? [];
-  if (!items.length) {
-    message.warning("当前分组没有勾选的指令");
-    return;
-  }
+const plan = ref<Plan>();
+const values = ref(new Map<string, string>());
+const sending = ref(false);
+const preview = computed(() => {
+  try { return { items: fillCommands(plan.value?.items ?? [], values.value), error: "" }; }
+  catch (error) { return { items: [], error: String(error) }; }
+});
+function dismiss() {
+  plan.value = undefined;
+  values.value.clear();
+}
+watch(() => [store.activePort, store.activeSession?.generation, connected.value], dismiss);
+function prepare(commands: QuickCommand[], batch: boolean) {
+  if (sending.value || looping.value || !commands.length || !store.quickCmds || !connected.value) return;
   try {
-    const target = store.executionTarget(store.activePort);
-    const times = loop ? f.loop.times : 1;
-    const interval = f.loop.interval_ms;
-    await executions.init();
-    await quickRunner.run(target, items, times, interval);
-  } catch (error) {
-    message.error(`批量发送已停止：${error}`);
-  }
+    const { times, interval_ms } = store.quickCmds.loop;
+    if (batch && (!Number.isSafeInteger(times) || times < 1 || !Number.isSafeInteger(interval_ms) || interval_ms < 0))
+      throw new Error("请检查循环次数和间隔");
+    const fields = templateFields(commands);
+    const request = { target: store.executionTarget(store.activePort), fields, batch,
+      items: commands.map(c => ({ ...c })), times: batch ? times : 1, interval: interval_ms };
+    if (fields.length || batch) plan.value = request;
+    else void execute(request, request.items);
+  } catch (error) { message.warning(String(error)); }
+}
+async function execute(request: Plan, items: QuickCommand[]) {
+  if (sending.value || looping.value || !items.length) return;
+  const { target, batch, times, interval } = request;
+  dismiss();
+  sending.value = true;
+  try {
+    if (target.port !== store.activePort || target.sessionGeneration !== store.executionTarget(target.port).sessionGeneration)
+      throw new Error("连接已变化，请重新选择");
+    if (batch) {
+      await executions.init();
+      await quickRunner.run(target, items, times, interval);
+    } else {
+      const [c] = items;
+      await store.writeTo(target, c.text, c.format === "hex", c.append_newline, "quick_command");
+    }
+  } catch (error) { message.error(`发送已停止：${error}`); }
+  finally { sending.value = false; }
 }
 </script>
 
@@ -239,13 +301,27 @@ async function sendSelected(loop: boolean) {
           <n-button size="tiny" quaternary>⋯</n-button>
         </n-dropdown>
       </div>
+      <div class="quick-filter">
+        <n-input v-model:value="query" size="small" placeholder="搜索指令或备注" clearable />
+        <n-button size="small" :type="favorites ? 'primary' : 'default'" :aria-pressed="favorites" secondary @click="favorites = !favorites">收藏</n-button>
+      </div>
       <div class="quick-list">
+        <p v-if="!visible.length" class="save-state">{{ favorites ? '本组暂无匹配的收藏' : '暂无匹配指令' }}</p>
         <div
-          v-for="(c, i) in store.quickCmds.groups[activeGroup]?.items"
+          v-for="{ c, i } in visible"
           :key="i"
-          class="quick-item"
+          class="quick-item" :class="{ destination: drag?.to === i }" :data-command-index="i"
         >
+          <button type="button" class="grip" title="拖动排序，或按上下键移动" aria-label="调整指令顺序"
+            @pointerdown="beginDrag($event, i)" @pointermove="pointerMove" @pointerup="endDrag" @lostpointercapture="drag = undefined"
+            @keydown.up.prevent="keyboardMove(i, -1, $event)" @keydown.down.prevent="keyboardMove(i, 1, $event)">
+            <AppIcon :icon="GripVertical" :size="14" />
+          </button>
           <n-checkbox v-model:checked="c.selected" :disabled="editBlocked" size="small" @update:checked="store.persistQuickCmds()" />
+          <button type="button" class="star" :class="{ starred: c.favorite }" :aria-pressed="!!c.favorite"
+            :title="c.favorite ? '取消收藏' : '收藏指令'" :aria-label="c.favorite ? '取消收藏' : '收藏指令'" @click="star(c)">
+            <AppIcon :icon="Star" :size="14" />
+          </button>
           <span class="quick-text" :title="c.note ? `${c.note}\n${c.text}` : c.text" @dblclick="openEdit(i)">
             <n-tag v-if="c.format === 'hex'" size="tiny" type="warning" :bordered="false">
               HEX
@@ -253,8 +329,6 @@ async function sendSelected(loop: boolean) {
             {{ c.note || c.text }}
           </span>
           <span class="item-ops">
-            <n-button size="tiny" quaternary aria-label="上移指令" @click="moveCmd(i, -1)">↑</n-button>
-            <n-button size="tiny" quaternary aria-label="下移指令" @click="moveCmd(i, 1)">↓</n-button>
             <n-button size="tiny" quaternary aria-label="编辑指令" @click="openEdit(i)">
               <AppIcon :icon="Pencil" :size="13" />
             </n-button>
@@ -267,7 +341,7 @@ async function sendSelected(loop: boolean) {
               删除这条指令？
             </n-popconfirm>
           </span>
-          <n-button size="tiny" secondary type="primary" :disabled="!connected || sending.has(store.activeSession?.generation ?? 0)" @click="sendQuick(c)">发送</n-button>
+          <n-button size="tiny" secondary type="primary" :disabled="!connected || sending || looping" @click="prepare([c], false)">发送</n-button>
         </div>
         <n-button size="tiny" dashed block class="mt-6" @click="openEdit(-1)">
           ＋ 新增指令
@@ -280,23 +354,23 @@ async function sendSelected(loop: boolean) {
             v-model:value="store.quickCmds.loop.times" :disabled="editBlocked"
             size="tiny"
             :min="1"
-            style="width: 80px"
+            style="width: 56px" :show-button="false"
             @update:value="store.persistQuickCmds()"
           />
-          次 / 间隔
+          次 · 间隔
           <n-input-number
             v-model:value="store.quickCmds.loop.interval_ms" :disabled="editBlocked"
             size="tiny"
             :min="0"
             :step="100"
-            style="width: 90px"
+            style="width: 65px" :show-button="false"
             @update:value="store.persistQuickCmds()"
           />
           ms
         </span>
         <span v-if="runningTarget" class="kb-hint">执行目标：{{ runningTarget.port }}</span>
-        <n-button v-if="!looping" size="tiny" type="primary" @click="sendSelected(true)">
-          发送选中
+        <n-button v-if="!looping" size="tiny" type="primary" :disabled="!connected || !selected.length || sending" @click="prepare(selected, true)">
+          发送选中 ({{ selected.length }})
         </n-button>
         <n-button v-else size="tiny" type="error" @click="quickRunner.stop()">停止</n-button>
       </div>
@@ -310,8 +384,24 @@ async function sendSelected(loop: boolean) {
       <small>支持旧版 UART 配置，也可手动添加常用指令。</small>
     </div>
 
-<!-- 指令编辑弹窗 -->
 </fieldset>
+<n-modal :show="!!plan" preset="card" style="width: min(480px, 92vw)" title="确认指令" @update:show="dismiss">
+  <div v-if="plan" class="edit-form preview">
+    <b>{{ plan.target.port }} · {{ plan.items.length }} 条 × {{ plan.times }} 次</b>
+    <label v-for="field in plan.fields" :key="field">{{ field }}
+      <n-input :value="values.get(field) ?? ''" :placeholder="'填写' + field" @update:value="values.set(field, $event)" />
+    </label>
+    <span v-if="preview.error">{{ preview.error }}</span>
+    <code v-for="(c, i) in preview.items" :key="i">{{ i + 1 }} · {{ c.text }}</code>
+  </div>
+  <template #footer>
+    <div class="modal-actions">
+      <n-button @click="dismiss">取消</n-button>
+      <n-button type="primary" :disabled="!!preview.error || !plan" @click="plan && execute(plan, preview.items)">确认发送</n-button>
+    </div>
+  </template>
+</n-modal>
+<!-- 指令编辑弹窗 -->
 <n-modal v-model:show="showEdit" preset="card" style="width: 520px"
   :title="editIdx >= 0 ? '编辑指令' : '新增指令'">
   <div class="edit-form">
@@ -321,6 +411,7 @@ async function sendSelected(loop: boolean) {
       :rows="3"
       :placeholder="editDraft.format === 'hex' ? 'Hex 数据，如 1A 2B 3C' : 'AT 指令或数据'"
     />
+    <small v-pre>文本模板可写 AT+CGDCONT={{编号}}。发送前填写参数，相同名称只填一次。</small>
     <n-input v-model:value="editDraft.note" placeholder="备注（可选，显示为按钮名称）" />
     <div class="edit-row">
       <n-checkbox :checked="editDraft.format === 'hex'"
@@ -346,7 +437,7 @@ async function sendSelected(loop: boolean) {
 
 <!-- 分组重命名弹窗 -->
 <n-modal v-model:show="showGroupEdit" preset="card" style="width: 380px" title="重命名分组">
-  <n-input v-model:value="groupNameDraft" @keydown.enter="saveGroupRename" />
+  <n-input v-model:value="groupNameDraft" @keydown.enter="!$event.isComposing && $event.keyCode !== 229 && saveGroupRename()" />
   <template #footer>
     <div class="modal-actions">
       <n-button @click="showGroupEdit = false">取消</n-button>
@@ -358,23 +449,33 @@ async function sendSelected(loop: boolean) {
 </template>
 
 <style scoped>
+.quick-filter { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+.quick-filter :deep(.n-input) { flex: 1; min-width: 0; }
+.star, .grip { display: inline-flex; background: none; color: var(--text-secondary); padding: 2px; border: 0; cursor: pointer; }
+.grip { cursor: grab; touch-action: none; color: var(--text-tertiary); }
+.starred { color: var(--brand-primary); }
+.starred :deep(svg) { fill: currentColor; }
+.destination { box-shadow: inset 0 -2px var(--brand-primary); }
+.preview { max-height: 56vh; overflow: auto; }
+.preview code { white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; background: var(--surface-base); border-radius: 6px; }
 .quick-editor { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; margin: 0; padding: 0; border: 0; }
-.save-state { margin: 0; padding: 4px 12px; font-size: 11px; color: var(--text-tertiary); }
+.save-state { margin: 0; padding: 2px; font-size: 12px; color: var(--text-tertiary); }
 .quick {
   min-width: 200px; flex-shrink: 0;
   display: flex; flex-direction: column; padding: 10px 10px 10px 4px;
 }
 .quick-floating { position: absolute; right: 8px; top: 4px; bottom: 8px; z-index: 10; padding: 12px; background: var(--surface-raised); border: 1px solid var(--border-default); border-radius: 10px; box-shadow: var(--shadow-lg); }
 .floating-hint { margin: 0 0 8px; font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
+.quick:not(.quick-floating) { background: var(--surface-raised); padding: 10px; margin: 10px 0; border: 1px solid var(--border-subtle); border-radius: 10px; }
 .quick-head {
   display: flex; flex-wrap: wrap; gap: 4px; justify-content: space-between; align-items: center;
-  padding: 2px 2px 8px; color: var(--text-primary);
+  padding: 2px; color: var(--text-primary);
 }
-.quick-list { flex: 1; overflow-y: auto; margin-top: 6px; }
+.quick-list { flex: 1; min-height: 48px; overflow-y: auto; margin-top: 6px; }
 .group-bar { display: flex; align-items: center; gap: 4px; }
 .quick-item {
-  display: flex; align-items: center; gap: 7px;
-  padding: 5px 4px; border-radius: 6px;
+  display: flex; align-items: center; gap: 4px;
+  padding: 6px 2px; border-radius: 6px;
   color: var(--text-primary);
 }
 .quick-item:hover { background: var(--surface-hover); }

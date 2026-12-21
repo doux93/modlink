@@ -13,7 +13,7 @@ await cp(path.join(source, "modulink-studio.exe"), path.join(destination, "modul
 if (process.env.MODULINK_GNU_PREVIEW === "1") {
   await cp(path.join(source, "WebView2Loader.dll"), path.join(destination, "WebView2Loader.dll"));
 }
-await cp(path.join(root, "docs/stability-0.2.0-beta.1.md"), path.join(destination, "TESTING.md"));
+await cp(path.join(root, "docs/stability-0.2.0-beta.2.md"), path.join(destination, "TESTING.md"));
 // Use the resources produced by Tauri, not repository fallbacks.
 await cp(path.join(source, "_up_/data"), path.join(destination, "data"), { recursive: true });
 if (!(await readdir(path.join(destination, "data/profiles"))).length) throw new Error("Missing module profiles");

@@ -36,6 +36,7 @@ async function screenshot(name) {
 }
 await page.addInitScript(()=>{
  localStorage.setItem('modulink-onboarding-completed','1');localStorage.setItem('ml.theme','light');
+ window.__queries=[];
  const callbacks=new Map();const listeners=new Map();let next=1;let failSettings=true;let failLogClose=true;let failAi=true;
  window.__emitFixtureEvent=(name,payload)=>callbacks.get(listeners.get(name))?.({event:name,payload,id:0});
  const flow={id:'network_attach',name:'入网连通性检查',kind:'checkup',verified:true,category:'network',execution_mode:'readonly',applies_to:[],source:'内置基础检查',steps:[{id:'sim',title:'SIM 卡',command:'AT+CPIN?',timeout_ms:2000}]};
@@ -45,7 +46,7 @@ await page.addInitScript(()=>{
   if(command==='plugin:event|listen'){listeners.set(args.event,args.handler);return next++;}
   if(command==='plugin:event|unlisten')return;
   if(command==='get_knowledge')return knowledge;
-  if(command==='list_serial_ports')return [{name:'COM3',description:'USB Serial Device'},{name:'COM7',description:'Second AT Port'},{name:'COM8',description:'Diagnostic Log Port'}];
+  if(command==='list_serial_ports')return [{name:'COM3',description:'USB Serial Device AT Port'},{name:'COM7',description:'Second AT Port'},{name:'COM8',description:'Diagnostic Log Port'}];
   if(command==='open_serial_ports'||command==='list_executions')return [];
   if(command==='load_quickcmds')return JSON.parse(localStorage.getItem('fixture.quickCommands') || 'null');
   if(command==='save_quickcmds'){if(window.__failNextQuickSave){window.__failNextQuickSave=false;throw new Error('Fixture: save denied');}localStorage.setItem('fixture.quickCommands',JSON.stringify(args.data));return;}
@@ -57,6 +58,10 @@ await page.addInitScript(()=>{
   if(command==='ai_chat'){if(failAi){failAi=false;throw new Error('Fixture: service unavailable');}return {choices:[{message:{content:'OK'}}]};}
   if(command==='close_serial'){if(args.port==='COM8' && failLogClose){failLogClose=false;throw new Error('Fixture: log port close denied');}return;}
   if(command==='open_serial')return {port:args.port,baud:args.baud,generation:1};
+  if(command==='execute_at' && args.request.source==='console' && args.request.steps[0].cmd==='AT+CSQ'){
+   window.__queries.push(args.request.target.port);
+   return {results:[{final_code:'OK',lines:[]}]};
+  }
   if(command==='run_diagnostic')return {flow_id:'network_attach',flow_name:flow.name,overall:'fail',steps:[{id:'sim',title:'SIM 卡检查',result:'fail',detail:'SIM 卡未就绪',reason:'设备返回 +CME ERROR: 10，未检测到 SIM 卡。',suggestion:'检查卡槽接触和卡片方向，重新上电后复测。',raw:['AT+CPIN?','+CME ERROR: 10'],collected:[],elapsed_ms:340}]};
   if(command==='get_capability_evidence_context')return '';
   throw new Error('Unexpected preview IPC: '+command);
@@ -202,6 +207,48 @@ try{
  await page.waitForFunction(()=>!document.querySelector('.quick').classList.contains('quick-floating'));
  assert((await page.locator('.io').boundingBox()).width>=440);
  await screenshot('dark-console-wide.png');
+ // Phase 2. Compare only AT sessions, exercise a guarded dual query and restore the paired log.
+ const draft = page.locator('.input-bar textarea').first();
+ await draft.fill('AT+CSQ');
+ const peer = page.getByLabel('并排对比',{exact:true});
+ assert.equal(await peer.locator('option').count(), 2);
+ await peer.selectOption('COM3');
+ await page.locator('.logpane-head b').filter({hasText:'对比 COM3'}).waitFor();
+ const sync = page.getByRole('button',{name:'同步查询',exact:true});
+ await draft.fill('AT+CFUN=0');
+ assert(await sync.isDisabled());
+ await draft.fill('AT+CSQ');
+ await sync.click();
+ await page.getByRole('button',{name:'同时发送',exact:true}).click();
+ await page.waitForFunction(()=>window.__queries.length===2);
+ assert.deepEqual(await page.evaluate(()=>window.__queries.sort()),['COM3','COM7']);
+ await screenshot('dark-compare.png');
+ await peer.selectOption('');
+ await page.locator('.logpane-head b').filter({hasText:'日志口 COM8'}).waitFor();
+ await page.locator('.session-tab').filter({hasText:'COM3'}).first().click();
+ assert.equal(await draft.inputValue(),'');
+ await draft.fill('中文草稿');
+ await page.locator('.session-tab').filter({hasText:'COM7'}).first().click();
+ assert.equal(await draft.inputValue(),'AT+CSQ');
+
+ // Build a parameterized command, reorder it, and inspect the filled preview without sending.
+ await page.getByRole('button',{name:'＋ 新增指令',exact:true}).click();
+ await page.getByPlaceholder('AT 指令或数据',{exact:true}).fill('AT+CGDCONT={{编号}}');
+ await page.locator('.n-modal').getByRole('button',{name:'保存',exact:true}).click();
+ await page.locator('.quick-item').nth(1).waitFor();
+ const grip = page.locator('.grip');
+ await grip.nth(1).dragTo(grip.first());
+ await page.waitForFunction(()=>document.querySelector('.quick-text').textContent.includes('CGDCONT'));
+ await page.locator('.star').first().click();
+ await page.getByRole('button',{name:'收藏',exact:true}).click();
+ assert.equal(await page.locator('.quick-item').count(),1);
+ await page.locator('.quick-item').first().getByRole('button',{name:'发送',exact:true}).click();
+ await page.getByPlaceholder('填写编号').fill('2');
+ await page.locator('.preview code').filter({hasText:'AT+CGDCONT=2'}).waitFor();
+ await screenshot('dark-template.png');
+ await page.locator('.n-modal').getByRole('button',{name:'取消',exact:true}).click();
+ await page.getByRole('button',{name:'收藏',exact:true}).click();
+
  await page.getByRole('button',{name:'收起快捷指令',exact:true}).click();
  await page.setViewportSize({width:1028,height:749});
  await page.locator('.quick').waitFor({state:'hidden'});
@@ -216,9 +263,41 @@ try{
  assert((await page.locator('.device-context').innerText()).includes('COM3'));
 
 
+ // Exercise a full retained buffer, viewport bounds, old rows, pause and literal highlights.
+ assert.equal(await draft.inputValue(),'中文草稿');
+ await page.getByRole('button',{name:'暂停',exact:true}).click();
+ await page.evaluate(()=>window.__emitFixtureEvent('serial://frames',Array.from({length:20000},(_,i)=>({
+  generation:1,seq:i+5,ts:Date.now(),port:'COM3',dir:'rx',kind:'response',text:'sample['+i+'] '+(i%13===0?'wrapped '.repeat(30):'OK'),
+ }))));
+ assert((await page.locator('.io .terminal').innerText()).includes('+CME ERROR'));
+ await page.getByRole('button',{name:'继续',exact:true}).click();
+ await page.locator('.io .txt').filter({hasText:'sample[19999]'}).waitFor();
+ assert(await page.locator('.io .line').count() < 200);
+ await page.locator('.io .terminal').focus();
+ await page.keyboard.press('Home');
+ await page.locator('.io .txt').filter({hasText:'sample[0]'}).waitFor();
+ await page.keyboard.press('Control+f');
+ const search = page.getByPlaceholder('过滤关键词…');
+ assert(await search.evaluate(el=>document.activeElement===el));
+ await search.fill('sample[13]');
+ await page.locator('.io mark').filter({hasText:'sample[13]'}).waitFor();
+ await page.locator('.io .txt').first().click({button:'right'});
+ await page.getByText('复制本行',{exact:true}).waitFor();
+ await search.click();
+ await page.getByRole('button',{name:'筛选',exact:true}).click();
+ await page.getByLabel('消息类型',{exact:true}).selectOption('tx');
+ await page.locator('.io .placeholder').waitFor();
+ await page.getByLabel('消息类型',{exact:true}).selectOption('rx');
+ await page.locator('.io mark').first().waitFor();
+ await screenshot('dark-filter.png');
+ await page.locator('.device-context').getByRole('button',{name:'添加设备',exact:true}).click();
+ await page.locator('.connection-dialog').getByRole('button',{name:'忘记配置'}).waitFor();
+ assert.equal(await page.getByLabel('日志串口波特率',{exact:true}).inputValue(),'921600');
+ await page.locator('.connection-dialog').getByRole('button',{name:'取消',exact:true}).click();
+
  assert.deepEqual(errors,[]);
  const screenshots=(await readdir(output)).filter(name=>name.endsWith('.png')).length;
- await writeFile(path.join(output,'result.json'), JSON.stringify({passed:true, fixture:true, commit:process.env.GITHUB_SHA, checks:['connection with custom settings', 'diagnostic result', 'AI draft handoff without sending', 'compact layout', 'compact heading and log height', 'single-device tab removal', 'empty panel stays closed', 'saved commands open automatically', 'dual-port automatic collapse', 'floating panel preserves terminal width', 'panel Escape returns focus', 'wide inline layout', 'explicit closed preference survives resize', 'device state and available actions', 'dark text contrast', 'settings failure preserves draft and saved state', 'settings retry applies saved state', 'partial group close retains state and retries', 'quick save failure retains edits and retries', 'AI is unverified until a successful test', 'AI failed connection retries without sending device logs'], screenshots, compact, dual, contrast},null,2));
+ await writeFile(path.join(output,'result.json'), JSON.stringify({passed:true, fixture:true, commit:process.env.GITHUB_SHA, checks:['guarded compare query and log restoration', 'draft isolation', 'drag, favorite and preview', '20k virtual rows, pause and literal filters', 'port memory', 'connection with custom settings', 'diagnostic result', 'AI draft handoff without sending', 'compact layout', 'compact heading and log height', 'single-device tab removal', 'empty panel stays closed', 'saved commands open automatically', 'dual-port automatic collapse', 'floating panel preserves terminal width', 'panel Escape returns focus', 'wide inline layout', 'explicit closed preference survives resize', 'device state and available actions', 'dark text contrast', 'settings failure preserves draft and saved state', 'settings retry applies saved state', 'partial group close retains state and retries', 'quick save failure retains edits and retries', 'AI is unverified until a successful test', 'AI failed connection retries without sending device logs'], screenshots, compact, dual, contrast},null,2));
  console.log(`Visual preview flows passed: connected fixture, diagnosis, AI handoff, ${screenshots} screenshots; no hardware used.`);
 }catch(error){
  await page.screenshot({path:path.join(output,'failure.png')}).catch(()=>{});

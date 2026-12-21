@@ -7,6 +7,7 @@ import { NConfigProvider, NMessageProvider, NDialogProvider, NSelect } from "nai
 import Connection from "../../src/components/DeviceConnectionDialog.vue";
 import DeviceContextBar from "../../src/components/DeviceContextBar.vue";
 import Console from "../../src/views/Console.vue";
+import LogAnalysis from "../../src/views/LogAnalysis.vue";
 import Diagnosis from "../../src/views/Diagnosis.vue";
 import Welcome from "../../src/components/onboarding/WelcomeOverlay.vue";
 import { useSerialStore } from "../../src/stores/serial";
@@ -251,4 +252,40 @@ it("exports a command snapshot and keeps editing available after an export failu
   mocks.save.mockResolvedValue("retry.ini"); mocks.invoke.mockResolvedValue(undefined);
   (await button("导出")).click(); await flushPromises();
   expect(wrapper!.find('.transfer-error').exists()).toBe(false);
+});
+
+it("rejects a dual query when either approved session has been replaced", async () => {
+  const serial = setup(Console, true);
+  const send = vi.spyOn(serial, "writeTo");
+  await wrapper!.get("select.compare").setValue("COM_B");
+  await wrapper!.get(".input-bar textarea").setValue("AT+CSQ");
+  (await button("同步查询")).click();
+  const confirm = await button("同时发送");
+  serial.sessions[1].generation++;
+  confirm.click();
+  await flushPromises();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("filters analysis events by severity, time and literal text without changing totals", async () => {
+  setup(LogAnalysis, true);
+  const rows = Array.from({ length: 110 }, (_, i) => ({
+    timestamp: i === 3 ? 0 : new Date(2026, 3, 1, 9, 30).getTime(),
+    severity: i < 2 ? "error" : "warning", level: "info", module_name: "USB",
+    raw_line: "serial[" + i + "]", message: "event " + i,
+  }));
+  mocks.invoke.mockResolvedValueOnce({ at: null, raw: { total_lines: 110, events: rows, summary: "USB" } });
+  wrapper!.findAllComponents(NSelect)[0].vm.$emit("update:value", "COM_A");
+  (await button("分析")).click();
+  await flushPromises();
+  expect(wrapper!.findAll(".event-card")).toHaveLength(100);
+  (await button("显示更多")).click();
+  await flushPromises();
+  expect(wrapper!.findAll(".event-card")).toHaveLength(110);
+  await wrapper!.get(".report-filters select").setValue("warning");
+  await wrapper!.get(".report-filters input").setValue("[3]");
+  expect(wrapper!.findAll(".event-card")).toHaveLength(1);
+  await wrapper!.get('.report-filters input[type="time"]').setValue("09:00:00");
+  expect(wrapper!.findAll(".event-card")).toHaveLength(0);
+  expect(wrapper!.get(".stat b").text()).toBe("110");
 });

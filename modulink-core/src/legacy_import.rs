@@ -22,6 +22,8 @@ pub struct QuickCommand {
     pub delay_ms: Option<u32>,
     pub selected: bool,
     #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
     pub note: String,
     /// 在老工具中的槽位号（1 起），保留以便导出回老格式
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -256,6 +258,7 @@ pub fn import_legacy_ini(content: &str, name: &str) -> QuickCmdsFile {
                     .map(|v| parse_bool(v))
                     .unwrap_or(false),
                 note: String::new(),
+                favorite: false,
                 legacy_slot: Some(n),
             },
         );
@@ -395,6 +398,16 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn old_commands_default_to_unstarred_and_favorites_survive_reload() {
+        let json = r#"{"text":"AT","format":"text","selected":false,"append_newline":true}"#;
+        let mut command: QuickCommand = serde_json::from_str(json).unwrap();
+        assert!(!command.favorite);
+        command.favorite = true;
+        let saved = serde_json::to_string(&command).unwrap();
+        assert_eq!(serde_json::from_str::<QuickCommand>(&saved).unwrap(), command);
+    }
 
     fn fixture(name: &str) -> String {
         let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
