@@ -51,6 +51,8 @@ const DeviceConnectionDialog = defineAsyncComponent(() => import("./components/D
 const connectionLoaded = ref(false);
 watch(connectionOpen, (open) => { if (open) connectionLoaded.value = true; }, { immediate: true });
 const showTools = ref(false);
+const WorkspaceBackup = defineAsyncComponent(() => import("./components/WorkspaceBackup.vue"));
+const { backupOpen } = useWorkspace();
 const historyLoaded = ref(false);
 watch(showExecutionHistory, (show) => { if (show) historyLoaded.value = true; });
 function closeDrawer() {
@@ -140,7 +142,8 @@ watch(
                 <span class="nav-label">{{ m.label }}</span>
               </div>
             </nav>
-            <div class="advanced-tools" @keydown.esc="showTools = false">
+            <div class="advanced-tools" @keydown.esc="showTools = false"
+              @focusout="!($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node | null) && (showTools = false)">
               <button class="nav-item tools-trigger" :class="{ active: active === 'stress' || active === 'logs' }" title="高级工具" :aria-expanded="showTools" @click="showTools = !showTools">
                 <AppIcon :icon="Wrench" class="nav-icon" /><span class="nav-label">高级工具</span>
               </button>
@@ -148,6 +151,7 @@ watch(
                 <p>按需使用的辅助工具</p>
                 <button @click="onNavigate('logs')">日志分析</button>
                 <button @click="onNavigate('stress')">稳定性验证</button>
+                <button @click="showTools = false; backupOpen = true">工作区备份与恢复</button>
               </div>
             </div>
             <div
@@ -209,6 +213,7 @@ watch(
         </div>
         <WelcomeOverlay v-if="showWelcome" @navigate="onNavigate" @close="helpRequested = false" />
         <DeviceConnectionDialog v-if="connectionLoaded" />
+        <WorkspaceBackup v-if="backupOpen" @close="backupOpen = false" />
       </n-dialog-provider>
     </n-message-provider>
   </n-config-provider>

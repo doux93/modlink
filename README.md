@@ -74,8 +74,9 @@ AI 网络取消与桌面验收流程见 [第三轮优化说明](docs/desktop-val
   旧版本 exe 旁 `data/` 会在首次启动时迁移）
 - Windows 验收包：[Actions](https://github.com/doux93/modlink/actions/workflows/ci.yml)
   中通过 CI 的运行会提供 `modulink-windows-preview` artifact。下载后完整解压，
-  保留 `data/`，双击 `modulink-studio.exe`；需要 Windows x64 与 WebView2 Runtime。
-  这是未签名的 debug 测试包，尚未完成真机验收，不是正式安装包。
+  运行 `ModuLink-Setup.exe` 安装到当前用户，或保留 `data/` 并运行 `modulink-studio.exe`。
+  需要 Windows x64 与 WebView2 Runtime。测试版使用 Release 构建，未签名，尚待硬件验收。
+  使用「高级工具 → 工作区备份与恢复」保存快捷指令与界面偏好，详见包内 TESTING.md。
   同次运行的 `windows-desktop-smoke` artifact 包含页面截图及检查结果；产物保留 14 天。
 
 ## 串口稳定性回归

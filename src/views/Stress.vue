@@ -15,6 +15,8 @@ import {
   useMessage,
 } from "naive-ui";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { useAsyncAction } from "../composables/useAsyncAction";
+import { useRunClock } from "../composables/useRunClock";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -66,8 +68,11 @@ const port = ref("");
 const running = ref(false);
 const stopping = ref(false);
 const runId = ref("");
+const confirming = ref(false);
+const lastRun = ref<{ port: string; start: number; count: number; hours: number }>();
+const { busy: exporting, run: saveAction } = useAsyncAction("压测报告导出失败", text => message.error(text));
 const startedAt = ref(0);
-const now = ref(Date.now());
+const now = useRunClock(running);
 
 // ---- single-command mode ----
 const preset = ref("alive");
@@ -113,7 +118,7 @@ const CATEGORY_LABELS: Record<string, string> = {
 };
 
 const portOptions = computed(() =>
-  store.sessions.filter((session) => session.connected).map((session) => ({
+  store.sessions.filter(s => s.connected && !s.closing && !store.deviceGroups.some(g => g.logPort === s.port)).map((session) => ({
     label: `${session.port} @${session.baud}`,
     value: session.port,
   }))
@@ -123,14 +128,16 @@ const stressProfile = computed(() => {
   return store.knowledge?.profiles.find((profile) => profile.id === profileId);
 });
 
+let requestVersion = 0;
 async function refreshScApplicable() {
+  const current = ++requestVersion;
   try {
     const ids = await invoke<string[]>("list_applicable_flows", {
       profileId: stressProfile.value?.id ?? null,
     });
-    scApplicableIds.value = new Set(ids);
+    if (current === requestVersion) scApplicableIds.value = new Set(ids);
   } catch {
-    scApplicableIds.value = null;
+    if (current === requestVersion) scApplicableIds.value = null;
   }
 }
 
@@ -189,25 +196,16 @@ function selectScenarioFlow(value: string | null) {
   scFlowSelectOpen.value = false;
 }
 
-const scProgress = computed(() => {
-  if (scDurationMode.value === "time") {
-    const planned = (scHours.value ?? 0) * 3600 * 1000;
-    if (planned <= 0) return 0;
-    return Math.min(100, (elapsedMs.value / planned) * 100);
-  }
-  const planned = scIterations.value ?? 0;
-  return planned > 0 ? Math.min(100, (completed.value / planned) * 100) : 0;
+const progress = computed(() => {
+  const plan = lastRun.value;
+  if (!plan) return 0;
+  const fraction = plan.hours ? elapsedMs.value / (plan.hours * 3600000) : completed.value / Math.max(1, plan.count);
+  return Math.min(100, fraction * 100);
 });
-
-// ---- shared computeds ----
-const progress = computed(() =>
-  mode.value === "scenario" ? scProgress.value
-    : (iterations.value ?? 0) > 0 ? Math.min(100, (completed.value / (iterations.value ?? 1)) * 100) : 0
-);
 const plannedDisplay = computed(() => {
+  if (lastRun.value) return lastRun.value.hours ? lastRun.value.hours + "h" : lastRun.value.count.toLocaleString();
   if (mode.value === "single") return (iterations.value ?? 0).toLocaleString();
-  if (scDurationMode.value === "time") return `${scHours.value ?? 0}h`;
-  return (scIterations.value ?? 0).toLocaleString();
+  return scDurationMode.value === "time" ? (scHours.value ?? 0) + "h" : (scIterations.value ?? 0).toLocaleString();
 });
 const successRate = computed(() =>
   completed.value ? `${((passed.value / completed.value) * 100).toFixed(2)}%` : "-"
@@ -247,21 +245,21 @@ const failureConclusion = computed(() => {
 
 let unlisten1: UnlistenFn | null = null;
 let unlisten2: UnlistenFn | null = null;
-let clock = 0;
 onMounted(async () => {
   await store.init();
   watch(
-    () => portOptions.value,
-    (opts) => {
+    () => [portOptions.value, running.value] as const,
+    ([opts, active]) => {
+      if (active) return;
       if (!opts.some((o) => o.value === port.value)) {
-        port.value = store.activePort || opts[0]?.value || "";
+        port.value = opts.find(o => o.value === store.activePort)?.value ?? opts[0]?.value ?? "";
       }
     },
     { immediate: true }
   );
   watch(() => stressProfile.value?.id, () => { if (mode.value === "scenario") refreshScApplicable(); });
   unlisten1 = await listen<StressProgressEvent>("stress://progress", (event) => {
-    if (event.payload.run_id !== runId.value) return;
+    if (!running.value || event.payload.run_id !== runId.value) return;
     completed.value = event.payload.completed;
     passed.value = event.payload.passed;
     failed.value = event.payload.failed;
@@ -270,7 +268,7 @@ onMounted(async () => {
     }
   });
   unlisten2 = await listen<ScenarioRoundEvent>("stress://round", (event) => {
-    if (event.payload.run_id !== runId.value) return;
+    if (!running.value || event.payload.run_id !== runId.value) return;
     completed.value = event.payload.passed + event.payload.failed;
     passed.value = event.payload.passed;
     failed.value = event.payload.failed;
@@ -284,15 +282,14 @@ onMounted(async () => {
       }
     }
   });
-  clock = window.setInterval(() => (now.value = Date.now()), 250);
 });
 onUnmounted(() => {
   unlisten1?.();
   unlisten2?.();
-  window.clearInterval(clock);
 });
 
 watch(mode, (m) => {
+  resetCounters();
   scFlowSelectOpen.value = false;
   if (m === "scenario") refreshScApplicable();
 });
@@ -315,6 +312,7 @@ function fmtDuration(ms: number) {
 }
 
 function resetCounters() {
+  lastRun.value = undefined;
   completed.value = 0;
   passed.value = 0;
   failed.value = 0;
@@ -331,6 +329,10 @@ async function startSingle() {
   resetCounters();
   runId.value = crypto.randomUUID();
   startedAt.value = Date.now();
+  lastRun.value = {
+    port: port.value, start: startedAt.value, count: (mode.value === "single" ? iterations.value : scIterations.value) ?? 0,
+    hours: mode.value === "scenario" && scDurationMode.value === "time" ? scHours.value : 0,
+  };
   now.value = startedAt.value;
   running.value = true;
   stopping.value = false;
@@ -354,19 +356,20 @@ async function startSingle() {
   finally { running.value = false; stopping.value = false; }
 }
 
-function confirmUnverifiedFlow(): Promise<boolean> {
+function confirmScenario(name: string): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false;
     const done = (v: boolean) => { if (!settled) { settled = true; resolve(v); } };
     dialog.warning({
-      title: "该用例未经实机复核",
-      content: "该流程尚未完成实机复核。请确认已检查服务器、APN、证书等现场参数，并了解流程可能修改设备状态。",
+      title: "确认重复执行场景",
+      content: `${port.value} · ${name} · ${plannedDisplay.value}。流程或恢复指令可能修改设备状态，请核对参数再继续。`,
       positiveText: "继续运行",
       negativeText: "取消",
       onPositiveClick: () => done(true),
       onNegativeClick: () => done(false),
       onMaskClick: () => done(false),
       onClose: () => done(false),
+      onAfterLeave: () => done(false),
     });
   });
 }
@@ -382,18 +385,23 @@ async function startScenario() {
   const selectedProfile = stressProfile.value?.id;
   if (!selectedSession || !flow) { message.warning("请重新选择设备和流程"); return; }
   let allowUnverified = false;
-  if (flow && !flow.verified) {
-    const ok = await confirmUnverifiedFlow();
+  if (!flow.verified || flow.execution_mode !== "readonly" || scFailurePolicy.value === "recover") {
+    confirming.value = true;
+    const ok = await confirmScenario(flow.name).finally(() => { confirming.value = false; });
     if (!ok) return;
     if (port.value !== selectedPort || !store.sessions.includes(selectedSession) || !selectedSession.connected ||
         selectedProfile !== stressProfile.value?.id || scFlowId.value !== flow.id || !store.knowledge?.flows.includes(flow)) {
       message.warning("设备或流程已变化，请重新确认"); return;
     }
-    allowUnverified = true;
+    allowUnverified = !flow.verified;
   }
   resetCounters();
   runId.value = crypto.randomUUID();
   startedAt.value = Date.now();
+  lastRun.value = {
+    port: port.value, start: startedAt.value, count: (mode.value === "single" ? iterations.value : scIterations.value) ?? 0,
+    hours: mode.value === "scenario" && scDurationMode.value === "time" ? scHours.value : 0,
+  };
   now.value = startedAt.value;
   running.value = true;
   stopping.value = false;
@@ -427,7 +435,11 @@ async function startScenario() {
   finally { running.value = false; stopping.value = false; }
 }
 
-function start() { mode.value === "single" ? startSingle() : startScenario(); }
+function start() {
+  if (confirming.value || running.value || !portOptions.value.some(o => o.value === port.value)) return;
+  if (mode.value === "single") void startSingle();
+  else void startScenario();
+}
 
 async function stop() {
   if (!running.value || !runId.value) return;
@@ -446,18 +458,20 @@ function esc(value: string) {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-async function exportReport() {
-  if (mode.value === "scenario") { exportScenario(); return; }
-  if (!report.value) return;
+function exportReport() {
+  return saveAction(mode.value === "scenario" ? exportScenario : exportSingle);
+}
+async function exportSingle() {
+  const r = report.value, context = lastRun.value;
+  if (!r || !context) return;
   const path = await saveDialog({
-    defaultPath: `压力测试_${port.value}_${new Date().toISOString().slice(0, 10)}.html`,
+    defaultPath: `压力测试_${context.port}_${new Date().toISOString().slice(0, 10)}.html`,
     filters: [{ name: "HTML 报告", extensions: ["html"] }],
   });
   if (!path) return;
-  const r = report.value;
   const failures = r.failures.map((sample) => `<tr><td>${sample.index}</td><td>${sample.elapsed_ms} ms</td><td>${esc(sample.final_code)}</td><td>${esc(sample.error)}</td><td><pre>${esc(sample.lines.join("\n"))}</pre></td></tr>`).join("");
   const html = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>压力测试报告</title><style>body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;max-width:960px;margin:32px auto;padding:0 20px;color:#222}h1{font-size:22px}.meta{color:#666;margin-bottom:18px}.metrics{display:flex;gap:24px;flex-wrap:wrap;padding:14px 0;border-block:1px solid #ddd}.metrics b{display:block;font-size:20px}table{width:100%;border-collapse:collapse;margin-top:18px}th,td{border-bottom:1px solid #ddd;padding:8px;text-align:left;vertical-align:top}pre{white-space:pre-wrap;word-break:break-all;margin:0;font-size:12px}</style></head><body>
-<h1>AT 压力测试报告</h1><div class="meta">端口：${esc(port.value)} ｜ 指令：${esc(r.command)} ｜ 时间：${new Date().toLocaleString("zh-CN")}</div>
+<h1>AT 压力测试报告</h1><div class="meta">端口：${esc(context.port)} ｜ 指令：${esc(r.command)} ｜ 时间：${new Date(context.start).toLocaleString("zh-CN")}</div>
 <div class="metrics"><span><b>${r.completed}/${r.planned}</b>完成</span><span><b>${r.passed}</b>通过</span><span><b>${r.failed}</b>失败</span><span><b>${r.avg_latency_ms.toFixed(1)} ms</b>平均延迟</span><span><b>${r.p95_latency_ms} ms</b>P95 延迟</span><span><b>${fmtDuration(r.elapsed_ms)}</b>总耗时</span></div>
 <h2>失败明细</h2>${failures ? `<table><thead><tr><th>轮次</th><th>延迟</th><th>终结码</th><th>原因</th><th>响应</th></tr></thead><tbody>${failures}</tbody></table>` : "<p>无失败记录</p>"}
 </body></html>`;
@@ -466,18 +480,18 @@ async function exportReport() {
 }
 
 async function exportScenario() {
-  if (!scReport.value) return;
+  const r = scReport.value, context = lastRun.value;
+  if (!r || !context) return;
   const path = await saveDialog({
-    defaultPath: `场景压测_${scReport.value.flow_id}_${new Date().toISOString().slice(0, 10)}.html`,
+    defaultPath: `场景压测_${r.flow_id}_${new Date().toISOString().slice(0, 10)}.html`,
     filters: [{ name: "HTML 报告", extensions: ["html"] }],
   });
   if (!path) return;
-  const r = scReport.value;
   const stepRows = r.step_stats.map((s) => `<tr><td>${esc(s.step_title)}</td><td>${s.count}</td><td>${s.min_ms}</td><td>${s.avg_ms.toFixed(0)}</td><td>${s.max_ms}</td><td>${s.p95_ms}</td></tr>`).join("");
   const clusterRows = r.failure_clusters.map((c) => `<tr><td>${esc(c.step_title)}</td><td>${esc(c.error_kind)}</td><td>${c.count}</td><td>${c.sample_rounds.join(", ")}</td></tr>`).join("");
   const failRows = r.failures.map((f) => `<tr><td>${f.index}</td><td>${esc(f.overall)}</td><td>${f.elapsed_ms} ms</td><td>${f.steps.map((s) => esc(s.title + ":" + s.reason)).join("<br>")}</td></tr>`).join("");
   const html = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>场景压测报告</title><style>body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;max-width:960px;margin:32px auto;padding:0 20px;color:#222}h1{font-size:22px}h2{margin-top:28px}.meta{color:#666}.metrics{display:flex;gap:24px;flex-wrap:wrap;padding:14px 0;border-block:1px solid #ddd}.metrics b{display:block;font-size:20px}.concl{padding:12px 16px;background:#fff7e6;border-radius:8px;margin:14px 0}table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid #ddd;padding:8px;text-align:left}pre{white-space:pre-wrap}</style></head><body>
-<h1>场景压测报告</h1><div class="meta">用例：${esc(r.flow_name)} ｜ 端口：${esc(port.value)} ｜ 时间：${new Date().toLocaleString("zh-CN")}</div>
+<h1>场景压测报告</h1><div class="meta">用例：${esc(r.flow_name)} ｜ 端口：${esc(context.port)} ｜ 时间：${new Date(context.start).toLocaleString("zh-CN")}</div>
 <div class="metrics"><span><b>${r.completed}/${r.planned}</b>完成</span><span><b>${r.passed}</b>通过</span><span><b>${r.failed}</b>失败</span><span><b>${successRate.value}</b>成功率</span><span><b>${r.avg_latency_ms.toFixed(0)} ms</b>平均</span><span><b>${r.p95_latency_ms} ms</b>P95</span><span><b>${fmtDuration(r.elapsed_ms)}</b>总耗时</span></div>
 ${failureConclusion.value ? `<div class="concl"><b>结论：</b>${esc(failureConclusion.value)}</div>` : ""}
 <h2>分步延迟分解</h2><table><thead><tr><th>步骤</th><th>次数</th><th>最小</th><th>平均</th><th>最大</th><th>P95</th></tr></thead><tbody>${stepRows}</tbody></table>
@@ -499,8 +513,8 @@ ${failureConclusion.value ? `<div class="concl"><b>结论：</b>${esc(failureCon
       <!-- 操作按钮固定在页头：任何模式、任何滚动位置都可见 -->
       <div class="head-actions">
         <n-tag size="small" :type="running ? 'warning' : 'default'" :bordered="false">{{ statusText }}</n-tag>
-        <n-button v-if="(mode === 'single' ? report : scReport) && !running" size="small" secondary @click="exportReport">导出报告</n-button>
-        <n-button v-if="!running" type="primary" :disabled="!portOptions.length || (mode === 'scenario' && (!scFlowId || !!scenarioBlockReason))" @click="start">
+        <n-button v-if="(mode === 'single' ? report : scReport) && !running" size="small" secondary :loading="exporting" @click="exportReport">导出报告</n-button>
+        <n-button v-if="!running" type="primary" :disabled="confirming || !portOptions.length || (mode === 'scenario' && (!scFlowId || !!scenarioBlockReason))" @click="start">
           <template #icon><AppIcon :icon="Play" :size="14" /></template>
           {{ mode === "single" ? "开始测试" : "开始压测" }}
         </n-button>
@@ -520,7 +534,7 @@ ${failureConclusion.value ? `<div class="concl"><b>结论：</b>${esc(failureCon
           <n-tab name="scenario" :disabled="running">场景序列（多步用例）</n-tab>
         </n-tabs>
         <label class="port-pick"><span>串口会话</span>
-          <n-select v-model:value="port" :options="portOptions" size="small" placeholder="选择端口" />
+          <n-select v-model:value="port" :disabled="running || confirming" :options="portOptions" size="small" placeholder="选择端口" />
         </label>
         <div class="session-summary">
           <span class="session-dot" :class="{ online: !!port }" />
@@ -632,7 +646,7 @@ ${failureConclusion.value ? `<div class="concl"><b>结论：</b>${esc(failureCon
     </section>
 
     <div class="progress-line">
-      <div class="progress-caption"><span>执行进度</span><b>{{ progress.toFixed(0) }}%</b></div>
+      <div class="progress-caption"><span>{{ lastRun ? lastRun.port + " · " : "" }}执行进度</span><b>{{ progress.toFixed(0) }}%</b></div>
       <div class="progress-track"><span :style="{ width: `${progress}%` }" /></div>
     </div>
     <section class="metrics">

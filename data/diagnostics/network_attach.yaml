@@ -42,20 +42,40 @@ steps:
     title: "SIM 卡"
     send: ["AT+CPIN?"]
     timeout_ms: 3000
-    parse: '\+CPIN: (?<state>.+)'
+    parse: '\+CPIN:\s*(?<state>.+?)\s*$'
     evaluate:
       - when: "state == 'READY'"
         result: pass
         detail: "SIM 就绪"
-      - when: "state == 'SIM PIN'"
+      - when: "state == 'SIM PIN' || final == '+CME ERROR: 11'"
         result: warn
         reason: "SIM 卡设置了 PIN 码"
-        suggestion: "执行 AT+CPIN=<pin> 解锁，或用手机取消 PIN 保护"
+        suggestion: "请先确认正确的 PIN，再按手册使用 AT+CPIN 解锁，避免多次输错。"
+        abort: true
+      - when: "state == 'SIM PUK' || final == '+CME ERROR: 12'"
+        result: fail
+        reason: "SIM 需要 PUK 解锁"
+        suggestion: "请向运营商获取正确的 PUK，不要反复尝试。"
+        abort: true
+      - when: "final == '+CME ERROR: 10'"
+        result: fail
+        reason: "未检测到 SIM 卡（CME 10）"
+        suggestion: "断电后检查卡槽、插入方向与接触情况，再上电复测。"
+        abort: true
+      - when: "final == '+CME ERROR: 14'"
+        result: warn
+        reason: "SIM 卡繁忙（CME 14）"
+        suggestion: "等待初始化完成，稍后重试 AT+CPIN?。"
+        abort: true
+      - when: "final == '+CME ERROR: 13'"
+        result: fail
+        reason: "SIM 卡读写异常（CME 13）"
+        suggestion: "断电检查卡座，用已知正常的 SIM 交叉验证。"
         abort: true
       - default: true
         result: fail
-        reason: "SIM 未就绪：{state}"
-        suggestion: "重新插拔 SIM；错误码含义见行内解读（CME 10/13/14）"
+        reason: "SIM 状态未确认（{final}，状态 {state}）"
+        suggestion: "核对 AT+CPIN? 原始响应与设备手册，确认卡槽选择。"
         abort: true
 
   - id: sim_identity
@@ -76,16 +96,20 @@ steps:
     title: "信号质量"
     send: ["AT+CSQ"]
     timeout_ms: 3000
-    parse: '\+CSQ: (?<rssi>\d+),(?<ber>\d+)'
+    parse: '\+CSQ:\s*(?<rssi>\d+)\s*,\s*(?<ber>\d+)'
     evaluate:
       - when: "final != 'OK' || rssi == ''"
-        result: fail
-        reason: "未收到有效的信号值（{final}）"
+        result: warn
+        reason: "未收到有效信号读数（{final}）"
+        suggestion: "查看 AT+CSQ 原始响应，结合注册状态判断。"
       - when: "rssi == 99"
-        result: fail
-        reason: "无信号 (rssi=99)"
-        suggestion: "检查天线是否接好；确认所在位置有网络覆盖；AT+COPS=? 扫网验证"
-        abort: true
+        result: warn
+        reason: "当前信号值未知（CSQ 99）"
+        suggestion: "稍后复测，结合注册状态检查天线、覆盖和信号测量支持情况。"
+      - when: "rssi > 31"
+        result: warn
+        reason: "超出标准 CSQ 范围（{rssi}）"
+        suggestion: "请按型号手册核对返回格式。"
       - when: "rssi < 10"
         result: warn
         reason: "信号弱 (rssi={rssi}, 约 {dbm} dBm)"
@@ -98,12 +122,16 @@ steps:
     title: "网络注册"
     send: ["AT+CEREG?"]
     timeout_ms: 3000
-    parse: '\+CEREG: \d+,(?<stat>\d+)'
-    retry: { times: 10, interval_ms: 2000, until: "stat == 1 || stat == 5" }
+    parse: '\+CEREG:\s*\d+\s*,\s*(?<stat>\d+)'
+    retry: { times: 10, interval_ms: 2000, until: "stat == 1 || stat == 5 || stat == 3 || final != 'OK'" }
     evaluate:
       - when: "stat == 1 || stat == 5"
         result: pass
         detail: "已注册{roam}"
+      - when: "final != 'OK' || stat == ''"
+        result: warn
+        reason: "未能确认 EPS 注册状态（{final}）"
+        suggestion: "核对 AT+CEREG? 是否受支持，再查看 AT+CREG? 或 AT+CGREG?。"
       - when: "stat == 3"
         result: fail
         reason: "注册被网络拒绝"
@@ -112,7 +140,7 @@ steps:
         abort: true
       - default: true
         result: fail
-        reason: "等待 20 秒仍未注册 (stat={stat})"
+        reason: "多次查询仍未确认注册 (stat={stat})"
         suggestion: "结合信号强度判断；AT+COPS=? 扫网确认能搜到运营商"
         collect: ["AT+COPS?"]
         abort: true
@@ -123,7 +151,7 @@ steps:
     timeout_ms: 4000
     parse: '\+CGPADDR:\s*1,\s*"?(?<ip>[0-9a-fA-F:.]+)"?'
     evaluate:
-      - when: "final == 'OK' && ip != '' && ip != '0.0.0.0' && ip != '::'"
+      - when: "final == 'OK' && assigned_ip == 1"
         result: pass
         detail: "当前 IP: {ip}"
       - default: true

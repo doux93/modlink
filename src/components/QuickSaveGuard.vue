@@ -29,6 +29,10 @@ onMounted(async () => {
 onBeforeUnmount(() => { disposed = true; store.quickGuardReady = false; unlisten?.(); });
 </script>
 <template>
+  <div v-if="store.startupError" class="quick-save-alert" role="alert">
+    <span>工作区初始化失败，串口监听尚未就绪。{{ store.startupError }}</span>
+    <n-button size="tiny" @click="store.init()">重新初始化</n-button>
+  </div>
   <div v-if="closeError || store.quickError" class="quick-save-alert" role="alert">
     <span>{{ closeError || store.quickError }}</span>
     <n-button v-if="store.quickLoaded" size="tiny" :loading="store.quickSaving" @click="retry">重试保存</n-button>

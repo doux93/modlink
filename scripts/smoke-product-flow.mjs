@@ -295,9 +295,27 @@ try{
  assert.equal(await page.getByLabel('日志串口波特率',{exact:true}).inputValue(),'921600');
  await page.locator('.connection-dialog').getByRole('button',{name:'取消',exact:true}).click();
 
+ // Preview invalid input, then restore a valid file without writing to any device.
+ await page.getByRole('button',{name:'高级工具',exact:true}).click();
+ await page.getByRole('button',{name:'工作区备份与恢复',exact:true}).click();
+ const picker = page.locator('.backup-content input[type=file]');
+ await picker.setInputFiles({name:'invalid.mlbackup',mimeType:'application/octet-stream',buffer:Buffer.from('{')});
+ await page.locator('.backup-content [role=alert]').waitFor();
+ assert.equal(await page.getByRole('button',{name:'确认恢复',exact:true}).count(),0);
+ const saved = await page.evaluate(()=>JSON.parse(localStorage.getItem('fixture.quickCommands')));
+ const backup = {schema:'modulink/workspace@1', created:new Date().toISOString(), commands:saved,
+  ui:{theme:'dark',fontSize:15,sidebarCollapsed:false,quickPanelPreference:'closed'}};
+ await picker.setInputFiles({name:'valid.mlbackup',mimeType:'application/octet-stream',buffer:Buffer.from(JSON.stringify(backup))});
+ await page.locator('.preview-backup').waitFor();
+ await screenshot('dark-backup.png');
+ await page.getByRole('button',{name:'确认恢复',exact:true}).click();
+ await page.locator('.backup-content').waitFor({state:'hidden'});
+ await page.waitForFunction(()=>localStorage.getItem('ml.fontSize')==='15');
+ assert.deepEqual(await page.evaluate(()=>window.__queries.sort()),['COM3','COM7']);
+
  assert.deepEqual(errors,[]);
  const screenshots=(await readdir(output)).filter(name=>name.endsWith('.png')).length;
- await writeFile(path.join(output,'result.json'), JSON.stringify({passed:true, fixture:true, commit:process.env.GITHUB_SHA, checks:['guarded compare query and log restoration', 'draft isolation', 'drag, favorite and preview', '20k virtual rows, pause and literal filters', 'port memory', 'connection with custom settings', 'diagnostic result', 'AI draft handoff without sending', 'compact layout', 'compact heading and log height', 'single-device tab removal', 'empty panel stays closed', 'saved commands open automatically', 'dual-port automatic collapse', 'floating panel preserves terminal width', 'panel Escape returns focus', 'wide inline layout', 'explicit closed preference survives resize', 'device state and available actions', 'dark text contrast', 'settings failure preserves draft and saved state', 'settings retry applies saved state', 'partial group close retains state and retries', 'quick save failure retains edits and retries', 'AI is unverified until a successful test', 'AI failed connection retries without sending device logs'], screenshots, compact, dual, contrast},null,2));
+ await writeFile(path.join(output,'result.json'), JSON.stringify({passed:true, fixture:true, commit:process.env.GITHUB_SHA, checks:['workspace backup validation and restore', 'guarded compare query and log restoration', 'draft isolation', 'drag, favorite and preview', '20k virtual rows, pause and literal filters', 'port memory', 'connection with custom settings', 'diagnostic result', 'AI draft handoff without sending', 'compact layout', 'compact heading and log height', 'single-device tab removal', 'empty panel stays closed', 'saved commands open automatically', 'dual-port automatic collapse', 'floating panel preserves terminal width', 'panel Escape returns focus', 'wide inline layout', 'explicit closed preference survives resize', 'device state and available actions', 'dark text contrast', 'settings failure preserves draft and saved state', 'settings retry applies saved state', 'partial group close retains state and retries', 'quick save failure retains edits and retries', 'AI is unverified until a successful test', 'AI failed connection retries without sending device logs'], screenshots, compact, dual, contrast},null,2));
  console.log(`Visual preview flows passed: connected fixture, diagnosis, AI handoff, ${screenshots} screenshots; no hardware used.`);
 }catch(error){
  await page.screenshot({path:path.join(output,'failure.png')}).catch(()=>{});

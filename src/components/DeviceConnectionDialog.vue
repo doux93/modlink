@@ -44,7 +44,7 @@ function forget() {
   if (selected.value) rememberPort(selected.value, null);
   restore();
 }
-const canConnect = computed(() => !!port.value && availablePorts.value.some((p) => p.value === port.value && !p.disabled)
+const canConnect = computed(() => store.listening && !!port.value && availablePorts.value.some((p) => p.value === port.value && !p.disabled)
   && validBaud(baud.value) && (!advanced.value || !logPort.value || (logPort.value !== port.value
     && logOptions.value.some((p) => p.value === logPort.value && !p.disabled) && validBaud(logBaud.value))));
 async function refresh(initial = false) {

@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import {
   NButton,
+  NCheckbox,
   NSelect,
   NTag,
   useDialog,
   useMessage,
 } from "naive-ui";
 import { ref, computed, watch, onMounted, onUnmounted } from "vue";
+import { useRunClock } from "../composables/useRunClock";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -20,6 +22,8 @@ import {
   Cable,
   Lightbulb,
 } from "@lucide/vue";
+import { useAsyncAction } from "../composables/useAsyncAction";
+import { priorityIssue, summaryForAI, countResults, diagnosticHtml } from "../services/diagnosticReport";
 import EmptyState from "../components/EmptyState.vue";
 import { useWorkspace } from "../composables/useWorkspace";
 import { useUiPrefs } from "../composables/useUiPrefs";
@@ -64,7 +68,7 @@ const expanded = ref<Set<string>>(new Set());
 const runId = ref("");
 const diagPort = computed(() => store.activeSession?.connected ? store.activePort : "");
 const startedAt = ref(0);
-const now = ref(Date.now());
+const now = useRunClock(running);
 const diagProfile = computed(() => {
   const profileId = store.sessions.find((session) => session.port === diagPort.value)?.profileId;
   return store.knowledge?.profiles.find((profile) => profile.id === profileId);
@@ -189,12 +193,7 @@ const displaySteps = computed(() =>
 const progress = computed(() =>
   displaySteps.value.length ? (steps.value.length / displaySteps.value.length) * 100 : 0
 );
-const summary = computed(() => ({
-  pass: steps.value.filter((step) => step.result === "pass").length,
-  warn: steps.value.filter((step) => step.result === "warn").length,
-  fail: steps.value.filter((step) => step.result === "fail").length,
-  skip: steps.value.filter((step) => step.result === "skip").length,
-}));
+const summary = computed(() => countResults(steps.value));
 const elapsedMs = computed(() =>
   running.value && startedAt.value
     ? now.value - startedAt.value
@@ -208,7 +207,6 @@ watch(() => [store.activePort, store.activeSession?.generation, store.activeProf
   if (!running.value && !confirming.value && !report.value) { steps.value = []; runContext.value = null; }
 });
 let unlisten: UnlistenFn | null = null;
-let clock = 0;
 onMounted(async () => {
   await store.init();
   // 画像变化（切端口/自动识别/热重载知识库）时刷新适用流程集合
@@ -218,13 +216,12 @@ onMounted(async () => {
     { immediate: true }
   );
   unlisten = await listen<DiagnosticStepEvent>("diag://step", (e) => {
-    if (e.payload.run_id === runId.value) steps.value.push(e.payload.step);
+    if (running.value && e.payload.run_id === runId.value
+        && !steps.value.some(s => s.id === e.payload.step.id)) steps.value.push(e.payload.step);
   });
-  clock = window.setInterval(() => (now.value = Date.now()), 250);
 });
 onUnmounted(() => {
   unlisten?.();
-  window.clearInterval(clock);
 });
 
 const ICONS = {
@@ -236,7 +233,7 @@ const ICONS = {
   pending: Circle,
 } as const;
 
-function confirmUnverifiedFlow(): Promise<boolean> {
+function confirmFlow(context: RunContext): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false;
     const done = (value: boolean) => {
@@ -245,8 +242,8 @@ function confirmUnverifiedFlow(): Promise<boolean> {
       resolve(value);
     };
     dialog.warning({
-      title: "该流程未经实机复核",
-      content: "此流程可能改变设备状态或触发联网，请先检查目标设备和现场参数。继续后仅允许绕过手册证据不足；无效指令、当前型号限制和实测能力限制仍会被后端拦截。",
+      title: context.flow.verified ? "确认运行可能改变设备状态的流程" : "该流程未经实机复核",
+      content: `${context.target.port} · ${context.flow.name}。此流程可能修改设备配置或触发联网。请确认已核对指令、参数及目标设备。`,
       positiveText: "确认并运行",
       negativeText: "取消",
       onPositiveClick: () => done(true),
@@ -270,10 +267,12 @@ async function start() {
   };
   confirming.value = true;
   try {
-    const allowUnverified = !context.flow.verified && await confirmUnverifiedFlow();
-    if (!context.flow.verified && !allowUnverified) return;
+    const allowUnverified = !context.flow.verified;
+    if ((allowUnverified || context.flow.execution_mode !== "readonly") && !await confirmFlow(context)) return;
     if (!sameTarget(context)) { message.warning("当前设备已变化，请确认目标设备后重新开始检查"); return; }
     steps.value = []; report.value = null; expanded.value = new Set();
+    includeRaw.value = false;
+    onlyIssues.value = false;
     runContext.value = context;
     runId.value = crypto.randomUUID(); startedAt.value = Date.now(); now.value = startedAt.value;
     running.value = true;
@@ -286,17 +285,18 @@ async function start() {
   } catch (e) {
     if (String(e) === "CANCELLED") message.info("诊断已取消");
     else message.error(String(e));
-  } finally { running.value = false; confirming.value = false; }
+  } finally { running.value = false; confirming.value = false; cancelling.value = false; }
 }
 
 function analyzeReport() {
   if (!report.value || !runContext.value || !canReviewCurrent.value) return;
   const context = runContext.value;
   executions.pendingAiPrompt = `请分析这次设备诊断，区分已确认的问题与待验证原因，并建议下一项检查。\n设备：${context.target.port} · ${context.profileName}\n流程：${context.flow.name}\n结果：${overallText.value}\n\n`
-    + report.value.steps.map((step) => `${step.title} [${step.result}]\n${step.detail}\n原因：${step.reason}\n建议：${step.suggestion}\n${step.raw.join("\n")}`).join("\n\n").slice(0, 12000);
+    + summaryForAI(report.value.steps);
   activeView.value = "ai";
 }
 function viewEvidence() {
+  onlyIssues.value = false;
   expanded.value = new Set(report.value?.steps.map((step) => step.id) ?? []);
   document.querySelector(".diag .steps")?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
@@ -311,10 +311,18 @@ function retest() {
   void start();
 }
 
+const cancelling = ref(false);
 async function cancel() {
-  if (!running.value || !runId.value) return;
-  try { await invoke("cancel_diagnostic", { runId: runId.value }); }
-  catch (e) { message.error(String(e)); }
+  if (!running.value || !runId.value || cancelling.value) return;
+  const id = runId.value;
+  cancelling.value = true;
+  try {
+    const accepted = await invoke<boolean>("cancel_diagnostic", { runId: id });
+    if (!accepted && running.value && runId.value === id) {
+      cancelling.value = false;
+      message.warning("取消请求未生效，请核对运行状态后重试");
+    }
+  } catch (e) { if (runId.value === id) cancelling.value = false; message.error(String(e)); }
 }
 
 function toggle(id: string) {
@@ -324,6 +332,9 @@ function toggle(id: string) {
 
 const overallText = computed(() => {
   if (!report.value) return "";
+  if (report.value.cancelled) return "检查已取消，结果不完整";
+  if (report.value.aborted && !summary.value.fail && summary.value.warn) return "检查已暂停，需先处理提示项";
+  if (report.value.overall === "pass" && (summary.value.fail || summary.value.warn)) return "必要检查已通过，选查项需关注";
   return { pass: "体检通过，未发现阻断问题", warn: "基本正常，但有需要注意的项", fail: "发现故障，请按建议处理" }[
     report.value.overall
   ];
@@ -335,71 +346,28 @@ function fmtDuration(ms: number) {
   return seconds >= 60 ? `${Math.floor(seconds / 60)}分 ${seconds % 60}秒` : `${seconds}秒`;
 }
 
+const includeRaw = ref(false);
+const onlyIssues = ref(false);
+const issue = computed(() => priorityIssue(steps.value));
+const shownSteps = computed(() => report.value && onlyIssues.value
+  ? displaySteps.value.filter(s => s.result === "warn" || s.result === "fail") : displaySteps.value);
+const { busy: exporting, run: doExport } = useAsyncAction("报告导出失败", text => message.error(text));
 async function exportReport() {
-  if (!report.value) return;
-  const content = buildHtml();
-  const path = await saveDialog({
-    defaultPath: `诊断报告_${runContext.value?.target.port}_${new Date().toISOString().slice(0, 10)}.html`,
-    filters: [{ name: "HTML 报告", extensions: ["html"] }],
+  if (!report.value || !runContext.value) return;
+  const port = runContext.value.target.port;
+  const content = diagnosticHtml(report.value, {
+    port, profile: runContext.value.profileName, started: startedAt.value, result: overallText.value,
+    duration: fmtDuration(elapsedMs.value), includeRaw: includeRaw.value,
   });
-  if (!path) return;
-  await invoke("save_text_file", { path, content });
-  message.success("报告已导出，可直接发给 FAE/客户");
-}
-
-function esc(s: string) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function buildHtml() {
-  const r = report.value!;
-  const color: Record<string, string> = { pass: "#18a058", warn: "#f0a020", fail: "#d03050", skip: "#999" };
-  // 导出 HTML 里不能用 Vue 组件对象（会渲染为 [object Object]），用文本符号
-  const ICON_GLYPH: Record<string, string> = {
-    pass: "✔",
-    warn: "!",
-    fail: "✘",
-    skip: "-",
-    running: "…",
-    pending: "○",
-  };
-  const rows = r.steps
-    .map(
-      (s) => `
-    <div class="step">
-      <div class="head" style="color:${color[s.result]}">${ICON_GLYPH[s.result] ?? "?"} ${esc(s.title)}
-        <small>${s.elapsed_ms} ms</small></div>
-      ${s.detail ? `<div class="detail">${esc(s.detail)}</div>` : ""}
-      ${s.reason ? `<div class="reason">原因：${esc(s.reason)}</div>` : ""}
-      ${s.suggestion ? `<div class="sugg">建议：${esc(s.suggestion)}</div>` : ""}
-      ${s.raw.length ? `<pre>${esc(s.raw.join("\n"))}</pre>` : ""}
-      ${s.collected
-        .map(([c, lines]) => `<pre class="collect">${esc(c)}\n${esc(lines.join("\n"))}</pre>`)
-        .join("")}
-    </div>`
-    )
-    .join("");
-  return `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>诊断报告</title>
-<style>
-body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;max-width:820px;margin:32px auto;padding:0 20px;color:#222}
-h1{font-size:22px} .meta{color:#666;font-size:13px;margin-bottom:20px}
-.overall{padding:12px 16px;border-radius:8px;font-weight:600;margin:16px 0;background:${
-    { pass: "#e8f5ec", warn: "#fdf3e3", fail: "#fbebee" }[r.overall]
-  };color:${color[r.overall]}}
-.step{border:1px solid #e5e7eb;border-radius:8px;padding:12px 16px;margin-bottom:10px}
-.head{font-weight:600} .head small{color:#999;font-weight:400;margin-left:8px}
-.detail{color:#555;margin-top:4px} .reason{color:#d03050;margin-top:4px} .sugg{color:#0369a1;margin-top:4px}
-pre{background:#f6f8fa;border-radius:6px;padding:8px 10px;font-size:12px;overflow-x:auto;margin-top:8px}
-.collect{border-left:3px solid #f0a020}
-
-</style></head><body>
-<h1>设备诊断报告</h1>
-<div class="meta">工具：ModuLink Studio ｜ 流程：${esc(r.flow_name)} ｜ 端口：${esc(runContext.value?.target.port ?? "-")}
- ｜ 型号：${esc(runContext.value?.profileName ?? "-")} ｜ 时间：${new Date(startedAt.value).toLocaleString("zh-CN")}</div>
-<div class="overall">${ICON_GLYPH[r.overall] ?? ""} ${esc(overallText.value)}</div>
-<div class="meta">检查项：${r.steps.length} ｜ 通过：${summary.value.pass} ｜ 警告：${summary.value.warn} ｜ 失败：${summary.value.fail} ｜ 耗时：${fmtDuration(elapsedMs.value)}</div>
-${rows}
-</body></html>`;
+  await doExport(async () => {
+    const path = await saveDialog({
+      defaultPath: `诊断报告_${port}_${Date.now()}.html`,
+      filters: [{ name: "HTML 报告", extensions: ["html"] }],
+    });
+    if (!path) return;
+    await invoke("save_text_file", { path, content });
+    message.success("报告已导出，分享前请核对敏感信息");
+  });
 }
 </script>
 
@@ -424,13 +392,13 @@ ${rows}
         <n-button v-else-if="!running" type="primary" :disabled="!diagPort || !selectedFlow || confirming" :loading="confirming" @click="start">
           开始检查
         </n-button>
-        <n-button v-else type="warning" @click="cancel">取消运行</n-button>
+        <n-button v-else type="warning" :loading="cancelling" @click="cancel">{{ cancelling ? "正在取消" : "取消运行" }}</n-button>
         <n-button secondary @click="openHistory">历史记录</n-button>
 
       </div>
     </header>
 
-    <div class="task-path" aria-label="排障步骤">
+    <div v-if="!report" class="task-path" aria-label="排障步骤">
       <span :class="{ done: !!diagPort }"><i>1</i> 连接设备</span><b>→</b>
       <span :class="{ current: !!diagPort && !report, done: !!report }"><i>2</i> 检查问题</span><b>→</b>
       <span :class="{ current: !!report }"><i>3</i> 处理与复测</span>
@@ -441,14 +409,24 @@ ${rows}
       {{ running ? '正在检查' : '本次结果' }}：<b>{{ runContext.target.port }} · {{ runContext.profileName }}</b> · {{ runContext.flow.name }}
       <span v-if="!canReviewCurrent" class="target-changed">当前设备已变化。本次结果仍属于上面的设备；复测与 AI 分析需使用同一设备会话。</span>
     </div>
-    <section v-if="report" class="result-review" :class="`result-${report.overall}`">
-      <div class="result-heading"><AppIcon :icon="ICONS[report.overall]" :size="22" /><div><h3>{{ overallText }}</h3><p>通过 {{ summary.pass }} 项 · 警告 {{ summary.warn }} 项 · 失败 {{ summary.fail }} 项 · {{ fmtDuration(elapsedMs) }}</p></div></div>
-      <p class="result-next">{{ report.overall === 'pass' ? '可导出本次报告，或继续在控制台调试。' : '展开下方异常证据，按建议处理，再对当前设备复测。' }}</p>
+    <section v-if="report" class="result-review" :class="report.cancelled ? 'result-cancelled' : `result-${report.overall}`">
+      <div class="result-heading"><AppIcon :icon="report.cancelled ? ICONS.skip : ICONS[report.overall]" :size="22" /><div><h3>{{ overallText }}</h3><p>通过 {{ summary.pass }} 项 · 警告 {{ summary.warn }} 项 · 失败 {{ summary.fail }} 项 · 跳过 {{ summary.skip }} 项 · {{ fmtDuration(elapsedMs) }}</p></div></div>
+      <div v-if="issue && !report.cancelled" class="priority">
+        <strong>优先处理 · {{ issue.title }}</strong>
+        <span>{{ issue.reason || issue.detail }}</span>
+        <span v-if="issue.suggestion">{{ issue.suggestion }}</span>
+      </div>
+      <p v-else class="result-next">{{ report.cancelled ? "保留了已完成的步骤，可重新检查。" : "可导出本次报告，或继续在控制台调试。" }}</p>
       <div class="result-actions">
-        <n-button type="primary" :disabled="!canReviewCurrent" @click="analyzeReport">{{ report.overall === 'pass' ? 'AI 解读结果' : 'AI 分析异常' }}</n-button>
+        <n-button v-if="!report.cancelled" type="primary" :disabled="!canReviewCurrent" @click="analyzeReport">{{ report.overall === 'pass' ? 'AI 解读结果' : 'AI 分析异常' }}</n-button>
         <n-button :disabled="!canReviewCurrent" @click="retest">处理后复测</n-button>
-        <n-button @click="viewEvidence">查看原始证据</n-button><n-button @click="exportReport">导出报告</n-button>
+        <n-button @click="viewEvidence">查看原始证据</n-button><n-button :loading="exporting" @click="exportReport">导出报告</n-button>
         <n-button text :disabled="!canReviewCurrent" @click="activeView = 'console'">返回控制台</n-button>
+      </div>
+      <div class="review-options">
+        <n-checkbox v-if="issue" size="small" v-model:checked="onlyIssues">只看异常</n-checkbox>
+        <n-checkbox size="small" v-model:checked="includeRaw">导出时附原始通信内容</n-checkbox>
+        <small>{{ includeRaw ? '可能包含设备标识、卡号及指令参数' : '默认导出摘要，分享前请检查内容' }}</small>
       </div>
     </section>
     <div v-if="diagPort && selectedFlow && !running && !report" class="run-meta">
@@ -485,6 +463,9 @@ ${rows}
       <span v-if="running || report">{{ fmtDuration(elapsedMs) }}</span>
     </div>
 
+    <ol class="plan-list" v-if="diagPort && selectedFlow && !running && !report">
+      <li v-for="(step,i) in selectedFlow.steps" :key="step.id"><b>{{ String(i + 1).padStart(2, '0') }}</b>{{ step.title }}</li>
+    </ol>
     <details v-if="diagPort && selectedFlow && !running && !report" class="check-plan">
       <summary>查看检查步骤与高级设置 · {{ selectedFlow.steps.length }} 项</summary>
       <FlowStepList :flow="selectedFlow" :disabled="running || confirming" @saved="onFlowSaved" />
@@ -507,8 +488,9 @@ ${rows}
     </div>
 
     <div v-if="running || report" class="steps">
-      <div v-for="s in displaySteps" :key="s.id" class="step-card" :class="`st-${s.result}`">
-        <div class="step-head" @click="s.result !== 'pending' && s.result !== 'running' && toggle(s.id)">
+      <div v-for="s in shownSteps" :key="s.id" class="step-card" :class="`st-${s.result}`">
+        <div class="step-head" role="button" tabindex="0" :aria-expanded="expanded.has(s.id)"
+          @keydown.enter.prevent="toggle(s.id)" @keydown.space.prevent="toggle(s.id)" @click="s.result !== 'pending' && s.result !== 'running' && toggle(s.id)">
           <span class="step-icon">
             <AppIcon :icon="ICONS[s.result as keyof typeof ICONS] || Circle" :size="16" />
           </span>
@@ -518,8 +500,8 @@ ${rows}
           <span v-else-if="s.result === 'pending'" class="step-ms">等待</span>
           <span v-else class="step-ms">{{ s.elapsed_ms }} ms</span>
         </div>
-        <div v-if="s.reason" class="step-reason">原因：{{ s.reason }}</div>
-        <div v-if="s.suggestion" class="step-sugg">
+        <div v-if="s.reason && (s.id !== issue?.id || running || report?.cancelled)" class="step-reason">原因：{{ s.reason }}</div>
+        <div v-if="s.suggestion && (s.id !== issue?.id || running || report?.cancelled)" class="step-sugg">
           <AppIcon :icon="Lightbulb" :size="13" />
           <span>{{ s.suggestion }}</span>
         </div>
@@ -538,6 +520,7 @@ ${rows}
 <style scoped>
 .page-kicker { color: var(--brand-primary); font-size: 12px; font-weight: 600; margin-bottom: 6px; }
 .diag { flex: 1; display: flex; flex-direction: column; padding: 18px 24px; min-width: 0; overflow-y: auto; }
+.diag-head h2, .diag-head p, .result-heading p { margin:0; }
 .diag-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px 20px; margin-bottom: 16px; }
 h2 { font-size: 18px; }
 .sub { color: var(--text-secondary); font-size: 13px; margin-top: 4px; }
@@ -615,6 +598,14 @@ h2 { font-size: 18px; }
 .task-path > b { font-weight: normal; }
 .run-target { padding: 12px 0; color: var(--text-secondary); font-size: 13px; }
 .target-changed { display: block; margin-top: 8px; color: var(--status-warning); }
+.priority { display: grid; gap: 4px; margin: 14px 0; padding: 12px 14px; border-radius: 8px; background: var(--surface-base); font-size: 13px; overflow-wrap: anywhere; }
+.priority span, .review-options small { color: var(--text-secondary); }
+.review-options { display:flex; align-items:center; flex-wrap:wrap; gap: 6px 18px; padding-top: 14px; }
+.result-pass .result-heading > :first-child { color: var(--status-success); }
+.result-fail .result-heading > :first-child { color: var(--status-danger); }
+.plan-list { display:grid; grid-template-columns:repeat(auto-fit, minmax(174px,1fr)); gap: 1px; background: var(--border-subtle); border: 1px solid var(--border-subtle); border-radius: 10px; margin: 0 0 16px; padding: 0; overflow: auto; list-style:none; flex-shrink:0; max-height: 34vh; }
+.plan-list li { display:flex; gap:10px; padding:14px; align-items:center; background: var(--surface-raised); font-size:13px; overflow-wrap:anywhere; }
+.plan-list b { color:var(--brand-primary); font-variant-numeric:tabular-nums; }
 .result-review { border: 1px solid var(--border-default); border-left: 4px solid var(--status-warning); background: var(--surface-raised); border-radius: 10px; padding: 20px; margin: 4px 0 18px; }
 .result-pass { border-left-color: var(--status-success); }
 .result-fail { border-left-color: var(--status-danger); }

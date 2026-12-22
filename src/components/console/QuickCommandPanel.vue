@@ -56,7 +56,7 @@ function blankCmd(): QuickCommand {
 }
 
 function ensureQuickCmds() {
-  if (!store.quickCmds) {
+  if (!store.quickCmds?.groups.length) {
     store.quickCmds = {
       schema: "modulink/quickcmds@1",
       name: "我的指令集",
@@ -155,6 +155,7 @@ function moveCmd(idx: number, delta: number) {
 
 // ---- 分组管理 ----
 const showGroupEdit = ref(false);
+const showRemoveGroup = ref(false);
 const groupNameDraft = ref("");
 
 function addGroup() {
@@ -180,6 +181,13 @@ function saveGroupRename() {
   showGroupEdit.value = false;
 }
 
+watch(() => store.quickCmds, () => {
+  activeGroup.value = 0;
+  favorites.value = false;
+  query.value = "";
+  showEdit.value = showRemoveGroup.value = showGroupEdit.value = false;
+  dismiss();
+}, { flush: "sync" });
 function removeGroup() {
   if (editBlocked.value) return;
   store.quickCmds!.groups.splice(activeGroup.value, 1);
@@ -296,7 +304,7 @@ async function execute(request: Plan, items: QuickCommand[]) {
             { label: '重命名当前分组', key: 'rename' },
             { label: '删除当前分组', key: 'remove' },
           ]"
-          @select="(k: string) => (k === 'add' ? addGroup() : k === 'rename' ? openGroupRename() : removeGroup())"
+          @select="(k: string) => (k === 'add' ? addGroup() : k === 'rename' ? openGroupRename() : (showRemoveGroup = true))"
         >
           <n-button size="tiny" quaternary>⋯</n-button>
         </n-dropdown>
@@ -435,6 +443,10 @@ async function execute(request: Plan, items: QuickCommand[]) {
   </template>
 </n-modal>
 
+<n-modal v-model:show="showRemoveGroup" preset="dialog" title="确认删除分组"
+  positive-text="删除分组" negative-text="取消" @positive-click="removeGroup">
+  删除「{{ store.quickCmds?.groups[activeGroup]?.name }}」和其中的 {{ store.quickCmds?.groups[activeGroup]?.items.length }} 条指令？删除后将自动保存。
+</n-modal>
 <!-- 分组重命名弹窗 -->
 <n-modal v-model:show="showGroupEdit" preset="card" style="width: 380px" title="重命名分组">
   <n-input v-model:value="groupNameDraft" @keydown.enter="!$event.isComposing && $event.keyCode !== 229 && saveGroupRename()" />

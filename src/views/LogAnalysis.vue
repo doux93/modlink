@@ -57,10 +57,11 @@ onMounted(async () => {
 onActivated(() => {
   const pendingPort = execStore.consumeLogPort();
   if (pendingPort) atPort.value = pendingPort;
+  else if (!atPort.value && portOptions.value.some(o => o.value === store.activePort)) atPort.value = store.activePort;
 });
 
 const portOptions = computed(() =>
-  store.sessions.filter((s) => s.connected).map((s) => ({
+  store.sessions.filter(s => s.connected && !s.closing && !store.deviceGroups.some(g => g.logPort === s.port)).map((s) => ({
     label: `${s.port} @${s.baud}`,
     value: s.port,
   }))
@@ -71,6 +72,17 @@ const logPortOptions = computed(() => {
   return store.sessions
     .filter((s) => s.connected && grouped.includes(s.port))
     .map((s) => ({ label: `${s.port} (log)`, value: s.port }));
+});
+
+watch(atPort, port => {
+  const paired = store.deviceGroups.find(g => g.atPort === port)?.logPort;
+  logPort.value = logPortOptions.value.some(o => o.value === paired) ? paired ?? "" : "";
+});
+watch(portOptions, ports => {
+  if (!ports.some(o => o.value === atPort.value)) atPort.value = "";
+});
+watch(logPortOptions, ports => {
+  if (!ports.some(o => o.value === logPort.value)) logPort.value = "";
 });
 
 async function openLogDirectory() {

@@ -46,6 +46,7 @@ export const useSerialStore = defineStore("serial", {
     previousLog: null as { port: string; generation: number; frames: Frame[] } | null,
     recordLogs: false,
     listening: false,
+    startupError: "",
     quickCmds: null as QuickCmdsFile | null,
     quickLoaded: false, quickLoading: false, quickSaving: false, quickClosing: false, quickGuardReady: false,
     quickRevision: 0, quickSavedRevision: 0, quickError: "",
@@ -93,6 +94,7 @@ export const useSerialStore = defineStore("serial", {
     async init() {
       if (this.listening) return;
       if (!serialInitPromise) {
+        this.startupError = "";
         serialInitPromise = (async () => {
           const unlisteners: UnlistenFn[] = [];
           const events = await eventsFor(this);
@@ -135,8 +137,10 @@ export const useSerialStore = defineStore("serial", {
       try {
         await currentInit;
       } catch (error) {
-        if (serialInitPromise === currentInit) serialInitPromise = null;
-        throw error;
+        if (serialInitPromise === currentInit) {
+          serialInitPromise = null;
+          this.startupError = String(error);
+        }
       }
     },
     async refreshPorts() {
@@ -261,7 +265,8 @@ export const useSerialStore = defineStore("serial", {
     },
     executionTarget(port: string): ExecutionTarget {
       const session = this.sessions.find((item) => item.port === port);
-      if (!session?.connected) throw new Error(`${port || "串口"} 会话未连接`);
+      if (!session?.connected || session.closing) throw new Error(`${port || "串口"} 会话未连接`);
+      if (this.deviceGroups.some(g => g.logPort === port)) throw new Error("日志口仅用于接收");
       return { port: session.port, sessionGeneration: session.generation };
     },
     async executeAt(

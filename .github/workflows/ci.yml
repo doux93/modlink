@@ -34,9 +34,21 @@ jobs:
         env:
           MODULINK_TEST_MANIFEST: "1"
       - name: Build Windows preview
-        run: npm run tauri build -- --debug --no-bundle --ci
+        run: npm run tauri build -- --bundles nsis --ci
       - name: Package Windows preview with resources
         run: node scripts/package-windows-preview.mjs
+      - name: Verify per-user Windows installation
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP "ModuLinkInstall"
+          $setup = Resolve-Path "artifacts/windows-preview/ModuLink-Setup.exe"
+          $proc = Start-Process -FilePath $setup.Path -ArgumentList "/S /D=$target" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Setup exited with $($proc.ExitCode)" }
+          $expected = Get-FileHash "artifacts/windows-preview/modulink-studio.exe"
+          $installed = Get-FileHash (Join-Path $target "modulink-studio.exe")
+          if ($expected.Hash -ne $installed.Hash) { throw "Installed binary mismatch" }
+          $flow = Join-Path $target "_up_/data/diagnostics/network_attach.yaml"
+          if (!(Test-Path $flow)) { throw "Missing installed diagnostics" }
+          Write-Host "Verified installed binary and diagnostics"
       - name: Smoke test packaged Windows WebView
         # WebView2 150+ ignores env-based CDP arguments for elevated hosts.
         # Follow Tauri's own e2e setup and run the test at medium integrity.

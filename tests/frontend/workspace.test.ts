@@ -289,3 +289,21 @@ it("filters analysis events by severity, time and literal text without changing 
   expect(wrapper!.findAll(".event-card")).toHaveLength(0);
   expect(wrapper!.get(".stat b").text()).toBe("110");
 });
+
+it("asks before running a verified state-changing flow and cancels cleanly", async () => {
+  const s = setup(Diagnosis, true);
+  s.knowledge!.flows[0].execution_mode = "mutating";
+  (await button("开始检查")).click();
+  (await button("取消")).click();
+  await flushPromises();
+  expect(mocks.invoke.mock.calls.some(([cmd])=>cmd==="run_diagnostic")).toBe(false);
+});
+it("never presents a cancelled report as a device fault, even with late step events", async () => {
+  setup(Diagnosis, true);
+  const original=mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (cmd,args)=>cmd==="run_diagnostic"?{...report(),cancelled:true}:original(cmd,args));
+  (await button("开始检查")).click();
+  await flushPromises();
+  expect(wrapper!.get(".result-review").text()).toContain("检查已取消");
+  expect(wrapper!.get(".result-review").text()).not.toContain("发现故障");
+});

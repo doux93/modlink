@@ -198,7 +198,7 @@ pub struct DiagReport {
 // ---------------------------------------------------------------- 表达式
 
 fn is_num(s: &str) -> bool {
-    !s.is_empty() && s.parse::<f64>().is_ok()
+    s.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
 fn eval_atom(atom: &str, vars: &HashMap<String, String>) -> bool {
@@ -474,11 +474,17 @@ fn interpolate(template: &str, vars: &HashMap<String, String>) -> String {
 /// 派生便捷变量
 fn add_derived(vars: &mut HashMap<String, String>) {
     if let Some(rssi) = vars.get("rssi").and_then(|v| v.parse::<i64>().ok()) {
-        if rssi != 99 {
+        if (0..=31).contains(&rssi) {
             vars.insert("dbm".into(), (rssi * 2 - 113).to_string());
         } else {
             vars.insert("dbm".into(), "-".into());
         }
+    }
+    if let Some(ip) = vars.get("ip") {
+        let assigned = ip
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| !addr.is_unspecified());
+        vars.insert("assigned_ip".into(), u8::from(assigned).to_string());
     }
     if let Some(stat) = vars.get("stat") {
         vars.insert(
@@ -527,7 +533,9 @@ fn run_step(
     step: &DiagStep,
     exec: &mut dyn AtExecutor,
     should_cancel: &mut dyn FnMut() -> bool,
+    abort_requested: &mut bool,
 ) -> StepReport {
+    *abort_requested = false;
     let started = std::time::Instant::now();
     let parse_re = step.parse.as_ref().and_then(|p| regex::Regex::new(p).ok());
 
@@ -684,6 +692,7 @@ fn run_step(
         if !hit {
             continue;
         }
+        *abort_requested = rule.abort;
         // 5. 补采信息
         let mut collected = Vec::new();
         for cmd in &rule.collect {
@@ -767,20 +776,16 @@ pub fn run_flow_controlled(
             steps.push(skipped);
             continue;
         }
-        let report = run_step(step, exec, should_cancel);
+        let mut stop = false;
+        let report = run_step(step, exec, should_cancel, &mut stop);
         if should_cancel() {
             cancelled = true;
         }
-        // 该步骤结果若存在同结果的 abort 规则 → 终止后续步骤
-        // （取消导致的 skip 不触发 abort）
-        let should_abort = !cancelled
+        // Different rules can emit the same result but have different stop policies.
+        let should_abort = stop
+            && !cancelled
             && !step.optional
-            && report.result != "pass"
-            && report.result != "skip"
-            && step
-                .evaluate
-                .iter()
-                .any(|r| r.abort && r.result == report.result);
+            && !matches!(report.result.as_str(), "pass" | "skip");
         on_step(&report);
         steps.push(report);
         if should_abort || exec.channel_lost() {
@@ -865,6 +870,8 @@ mod tests {
             if cmd.starts_with("AT+CPIN?") {
                 return match s {
                     "no_sim" => cme(10),
+                    "sim_busy" => cme(14),
+                    "puk" => ok(vec!["+CPIN: SIM PUK"]),
                     "pin_locked" => ok(vec!["+CPIN: SIM PIN"]),
                     _ => ok(vec!["+CPIN: READY"]),
                 };
@@ -872,12 +879,15 @@ mod tests {
             if cmd.starts_with("AT+CSQ") {
                 return match s {
                     "weak_signal" => ok(vec!["+CSQ: 4,0"]),
+                    "unknown_signal" => ok(vec!["+CSQ:99, 99"]),
+                    "bad_signal" => ok(vec!["+CSQ: 9223372036854775807,0"]),
                     _ => ok(vec!["+CSQ: 23,0"]),
                 };
             }
             if cmd.starts_with("AT+CEREG?") {
                 return match s {
                     "reg_denied" => ok(vec!["+CEREG: 0,3"]),
+                    "roaming" => ok(vec!["+CEREG: 2, 5"]),
                     "weak_signal" => ok(vec!["+CEREG: 0,1"]),
                     _ => ok(vec!["+CEREG: 0,1"]),
                 };
@@ -899,6 +909,7 @@ mod tests {
             }
             if cmd.starts_with("AT+CGPADDR") {
                 return match s {
+                    "ipv6_zero" => ok(vec!["+CGPADDR: 1,0:0:0:0:0:0:0:0"]),
                     "apn_wrong" => ok(vec!["+CGPADDR: 1,\"0.0.0.0\""]),
                     _ => ok(vec!["+CGPADDR: 1,\"10.1.2.3\""]),
                 };
@@ -921,6 +932,64 @@ mod tests {
         let flow = load_flow();
         let mut exec = MockExec { scenario };
         run_flow(&flow, &mut exec, &mut |_| {})
+    }
+
+    #[test]
+    fn only_the_matched_rule_can_stop_a_required_step() {
+        let mut flow = load_flow();
+        let step = &mut flow.steps[0];
+        let mut first = step.evaluate[0].clone();
+        first.result = "fail".into();
+        first.abort = false;
+        step.evaluate[0] = first;
+        assert!(step.evaluate[1].abort);
+        let report = run_flow(&flow, &mut MockExec { scenario: "normal" }, &mut |_| {});
+        assert!(!report.aborted);
+        assert_eq!(report.steps[2].result, "pass");
+        assert_eq!(report.overall, "fail");
+    }
+
+    #[test]
+    fn unavailable_signal_does_not_hide_registration() {
+        for scenario in ["unknown_signal", "bad_signal"] {
+            let report = run(scenario);
+            assert_eq!(
+                report
+                    .steps
+                    .iter()
+                    .find(|s| s.id == "signal")
+                    .unwrap()
+                    .result,
+                "warn"
+            );
+            assert_eq!(
+                report.steps.iter().find(|s| s.id == "reg").unwrap().result,
+                "pass"
+            );
+        }
+    }
+
+    #[test]
+    fn distinguishes_card_and_network_states() {
+        for (scenario, expected) in [("no_sim", "未检测到"), ("puk", "PUK"), ("sim_busy", "繁忙")]
+        {
+            let report = run(scenario);
+            assert!(report.steps[2].reason.contains(expected));
+            assert!(report.aborted);
+        }
+        assert!(run("roaming")
+            .steps
+            .iter()
+            .any(|s| s.detail.contains("漫游")));
+        assert_eq!(
+            run("ipv6_zero")
+                .steps
+                .iter()
+                .find(|s| s.id == "pdp")
+                .unwrap()
+                .result,
+            "warn"
+        );
     }
 
     #[test]
@@ -1237,7 +1306,7 @@ mod tests {
             urc_line: Some("+MIPOPEN: 0,0"),
             armed: None,
         };
-        let report = run_step(&urc_step(), &mut exec, &mut || false);
+        let report = run_step(&urc_step(), &mut exec, &mut || false, &mut false);
         assert_eq!(report.result, "pass", "{report:?}");
         assert!(report.raw.iter().any(|l| l.contains("+MIPOPEN: 0,0")));
     }
@@ -1248,7 +1317,7 @@ mod tests {
             urc_line: None,
             armed: None,
         };
-        let report = run_step(&urc_step(), &mut exec, &mut || false);
+        let report = run_step(&urc_step(), &mut exec, &mut || false, &mut false);
         assert_eq!(report.result, "fail");
         assert!(report.reason.contains("urc=0"));
     }

@@ -2,6 +2,7 @@
 import {
   NButton,
   NCheckbox,
+  NPopconfirm,
   NInput,
   NTag,
   NTooltip,
@@ -10,7 +11,7 @@ import {
 import { ref, computed, onMounted, onBeforeUnmount, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { X, Cable, FileText, AlertTriangle, Pause, Play, Search, SlidersHorizontal } from "@lucide/vue";
+import { X, Cable, FileText, AlertTriangle, Pause, Play, Search, SlidersHorizontal, ArchiveRestore, History } from "@lucide/vue";
 import CompareSend from "../components/console/CompareSend.vue";
 import { useConsoleSession } from "../composables/useConsoleSession";
 import { newFilter } from "../utils/consoleFrames";
@@ -27,7 +28,7 @@ import { useAsyncAction } from "../composables/useAsyncAction";
 
 const store = useSerialStore();
 const message = useMessage();
-const { connectDevice } = useWorkspace();
+const { connectDevice, backupOpen, openHistory } = useWorkspace();
 const { activeView } = useUiPrefs();
 const visibleSessionCount = computed(() => store.deviceGroups.length + store.standaloneSessions.length);
 
@@ -59,7 +60,7 @@ function shortcut(e: KeyboardEvent) {
   if (activeView.value !== "console" || e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
       !e.ctrlKey || e.altKey || document.querySelector(".n-modal, .n-drawer")) return;
   const key = e.key.toLowerCase();
-  if (key === "f") { searchInput.value?.focus(); searchInput.value?.select(); }
+  if (key === "f" && searchInput.value) { searchInput.value?.focus(); searchInput.value?.select(); }
   else if (e.shiftKey && key === "p" && store.activePort) { if (!e.repeat) freeze(); }
   else if (/^[1-9]$/.test(key) && devices.value[Number(key) - 1]) store.activePort = devices.value[Number(key) - 1].port;
   else if (e.shiftKey && key === "c") {
@@ -190,7 +191,7 @@ function onKey(e: KeyboardEvent) {
         <n-button size="small" secondary :disabled="!connected" @click="activeView = 'diag'">诊断当前设备</n-button>
       </div>
     </header>
-    <div class="toolbar" aria-label="终端显示设置">
+    <div v-if="store.activePort" class="toolbar" aria-label="终端显示设置">
       <n-input ref="searchInput" v-model:value="ws.filter.keyword" size="small" placeholder="过滤关键词…" title="Ctrl+F" clearable class="search">
         <template #prefix><AppIcon :icon="Search" :size="14" /></template>
       </n-input>
@@ -209,18 +210,19 @@ function onKey(e: KeyboardEvent) {
         </template>
         切换终端字号
       </n-tooltip>
-      <n-button size="small" quaternary :disabled="!store.activePort" :loading="savingLog" @click="saveLog">
+      <n-button size="small" quaternary :disabled="!store.activePort" title="保存当前会话全部可用日志，导出筛选结果请点筛选" :loading="savingLog" @click="saveLog">
         保存日志
       </n-button>
       <n-button v-if="store.previousLog" size="small" quaternary :loading="savingLog" @click="savePortLog(store.previousLog.port, true)">
         导出上次 {{ store.previousLog.port }}
       </n-button>
-      <n-button size="small" quaternary :disabled="!store.activePort || !!snapshot" @click="store.clear()">
-        清屏
-      </n-button>
+      <n-popconfirm :key="sessionKey" @positive-click="store.clear()">
+        <template #trigger><n-button size="small" quaternary :disabled="!store.activeFrames.length || !!snapshot">清屏</n-button></template>
+        清除 {{ store.activePort }} 的全部显示缓存？断线后将无法再导出这些行。
+      </n-popconfirm>
     </div>
 
-    <div v-if="ws.advanced" class="filters">
+    <div v-if="store.activePort && ws.advanced" class="filters">
       <select v-model="ws.filter.kind" aria-label="消息类型">
         <option value="">全部消息</option><option value="rx">接收 RX</option><option value="tx">发送 TX</option>
         <option value="urc">主动上报</option><option value="error">异常</option><option value="final">结束码</option>
@@ -278,7 +280,15 @@ function onKey(e: KeyboardEvent) {
         </div>
         <EmptyState v-if="!connected && !store.activeFrames.length" class="connection-empty" :icon="Cable"
           :title="store.sessions.length ? '当前设备已断开' : '准备好开始调试了吗'" description="选择 AT 串口与波特率，连接后可发送指令，或运行基础诊断定位问题。"
-          action-label="连接设备" @action="connectDevice" />
+          action-label="连接设备" @action="connectDevice">
+          <div v-if="!store.activePort" class="offline-links">
+            <button @click="activeView = 'logs'"><AppIcon :icon="FileText" :size="19" />分析日志</button>
+            <button @click="openHistory"><AppIcon :icon="History" :size="19" />查看执行记录</button>
+            <button @click="backupOpen = true"><AppIcon :icon="ArchiveRestore" :size="19" />备份与恢复</button>
+          </div>
+          <n-button v-if="!store.activePort && store.previousLog" :loading="savingLog"
+            @click="savePortLog(store.previousLog.port, true)">导出上次 {{ store.previousLog.port }}</n-button>
+        </EmptyState>
         <TerminalLog v-else
           :frames="displayedFrames"
           :source-key="`${store.activePort}:${store.activeSession?.generation ?? 0}`"
@@ -291,7 +301,7 @@ function onKey(e: KeyboardEvent) {
           :urc-patterns="store.activeProfile?.urc_patterns ?? []"
           :empty-message="filtered ? '没有匹配过滤条件的行' : store.sessions.length ? '等待数据…' : '点击「连接设备」开始调试'"
         />
-        <div class="statusbar">
+        <div v-if="store.activePort" class="statusbar">
           <span title="本次软件运行中所有端口的累计接收量">总 RX <b>{{ store.rxBytes.toLocaleString() }}</b> B</span>
           <span title="本次软件运行中所有端口的累计发送量">总 TX <b>{{ store.txBytes.toLocaleString() }}</b> B</span>
           <span v-if="snapshot" class="paused">已暂停显示</span>
@@ -306,7 +316,7 @@ function onKey(e: KeyboardEvent) {
             {{ store.lastError }}
           </span>
         </div>
-        <div v-if="docHint" class="doc-hint">
+        <div v-if="store.activePort && docHint" class="doc-hint">
           <span class="doc-cmd">{{ docHint.syntax || docHint.cmd }}</span>
           <n-tag v-if="docHint.risk !== 'none'" size="tiny" type="error" :bordered="false">
             <AppIcon :icon="AlertTriangle" :size="11" />
@@ -314,7 +324,7 @@ function onKey(e: KeyboardEvent) {
           </n-tag>
           <span class="doc-text">{{ docHint.doc }}</span>
         </div>
-        <div class="input-bar">
+        <div v-if="store.activePort" class="input-bar">
           <n-input
             v-model:value="input"
             type="textarea"
@@ -350,7 +360,10 @@ function onKey(e: KeyboardEvent) {
           <div class="logpane-ops">
             <n-checkbox v-model:checked="ws.logAutoScroll" size="small">滚动</n-checkbox>
             <n-button size="tiny" quaternary :loading="savingLog" @click="saveLogPane">保存</n-button>
-            <n-button size="tiny" quaternary :disabled="!!snapshot" @click="clearLogPane">清屏</n-button>
+            <n-popconfirm :key="secondaryKey" @positive-click="clearLogPane">
+              <template #trigger><n-button size="tiny" quaternary :disabled="!!snapshot || !store.framesByPort[secondary]?.length">清屏</n-button></template>
+              清除 {{ secondary }} 的全部显示缓存？
+            </n-popconfirm>
           </div>
         </div>
         <TerminalLog
@@ -375,7 +388,16 @@ function onKey(e: KeyboardEvent) {
 </template>
 
 <style scoped>
-.connection-empty { flex: 1; background: var(--surface-raised); border: 1px dashed var(--border-default); border-radius: 10px; }
+.connection-empty { flex: 1; overflow-y:auto; justify-content:safe center; min-height:0; background: radial-gradient(ellipse at 50% 20%,var(--brand-primary-soft),transparent 58%),var(--surface-raised); border: 1px solid var(--border-subtle); border-radius: 12px; }
+.connection-empty :deep(.empty-title) { font-size:19px; margin: 4px 0; }
+.connection-empty :deep(.empty-desc) { max-width: 380px; margin: 0 0 10px; line-height:1.8; }
+.offline-links { display:flex; gap:6px; flex-wrap:wrap; justify-content:center; margin-top:24px; }
+.offline-links button { display:flex; background:transparent; gap:8px; padding:9px 12px; align-items:center; color:var(--text-secondary); border:1px solid var(--border-subtle); border-radius:8px; cursor:pointer; font:inherit; font-size:13px; }
+.offline-links button:hover { color:var(--brand-primary); background:var(--brand-primary-soft); }
+.input-bar { background:var(--surface-raised); padding:7px; border-radius:10px; border:1px solid var(--border-subtle); }
+.input-bar:focus-within { border-color:var(--brand-primary); }
+.input-side { min-width:86px; }
+.input-side :deep(.n-button) { border-radius:6px; }
 .console { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 .toolbar {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px;

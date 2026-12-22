@@ -19,7 +19,7 @@ pub fn save_text_file(path: String, content: String) -> Result<(), String> {
     if content.len() > 20 * 1024 * 1024 {
         return Err("导出内容超过 20 MiB 限制".into());
     }
-    let path = validate_output_path(&path, &["txt", "log", "html"])?;
+    let path = validate_output_path(&path, &["txt", "log", "html", "mlbackup"])?;
     crate::atomic_file::write(&path, content.as_bytes())
 }
 
@@ -47,7 +47,7 @@ pub fn restore_quickcmds(paths: State<'_, AppPaths>) -> Result<QuickCmdsFile, St
 pub fn export_legacy(path: String, data: QuickCmdsFile) -> Result<(), String> {
     let ini = export_legacy_ini(&data);
     let path = validate_output_path(&path, &["ini"])?;
-    std::fs::write(path, ini).map_err(|e| format!("写入失败: {e}"))
+    crate::atomic_file::write(&path, ini.as_bytes())
 }
 
 #[tauri::command]
