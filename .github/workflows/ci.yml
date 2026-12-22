@@ -43,12 +43,8 @@ jobs:
           $setup = Resolve-Path "artifacts/windows-preview/ModuLink-Setup.exe"
           $proc = Start-Process -FilePath $setup.Path -ArgumentList "/S /D=$target" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "Setup exited with $($proc.ExitCode)" }
-          $expected = Get-FileHash "artifacts/windows-preview/modulink-studio.exe"
-          $installed = Get-FileHash (Join-Path $target "modulink-studio.exe")
-          if ($expected.Hash -ne $installed.Hash) { throw "Installed binary mismatch" }
-          $flow = Join-Path $target "_up_/data/diagnostics/network_attach.yaml"
-          if (!(Test-Path $flow)) { throw "Missing installed diagnostics" }
-          Write-Host "Verified installed binary and diagnostics"
+          node scripts/verify-windows-install.mjs "$target"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke test packaged Windows WebView
         # WebView2 150+ ignores env-based CDP arguments for elevated hosts.
         # Follow Tauri's own e2e setup and run the test at medium integrity.
