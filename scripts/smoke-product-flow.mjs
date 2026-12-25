@@ -62,6 +62,16 @@ await page.addInitScript(()=>{
    window.__queries.push(args.request.target.port);
    return {results:[{final_code:'OK',lines:[]}]};
   }
+  if(command==='run_scenario_stress_test')return new Promise(resolve=>{
+   window.__cancelScenario=id=>{
+    if(id!==args.runId)return false;
+    resolve({flow_id:flow.id,flow_name:flow.name,planned:args.config.iterations,completed:0,passed:0,failed:0,
+     cancelled:true,stopped_on_failure:false,time_limit_reached:false,elapsed_ms:100,avg_latency_ms:0,p95_latency_ms:0,
+     failures:[],failure_clusters:[],step_stats:[],recovery_attempts:0,recovery_failures:0});
+    return true;
+   };
+  });
+  if(command==='cancel_stress_test')return window.__cancelScenario(args.runId);
   if(command==='run_diagnostic')return {flow_id:'network_attach',flow_name:flow.name,overall:'fail',steps:[{id:'sim',title:'SIM 卡检查',result:'fail',detail:'SIM 卡未就绪',reason:'设备返回 +CME ERROR: 10，未检测到 SIM 卡。',suggestion:'检查卡槽接触和卡片方向，重新上电后复测。',raw:['AT+CPIN?','+CME ERROR: 10'],collected:[],elapsed_ms:340}]};
   if(command==='get_capability_evidence_context')return '';
   throw new Error('Unexpected preview IPC: '+command);
@@ -313,9 +323,31 @@ try{
  await page.waitForFunction(()=>localStorage.getItem('ml.fontSize')==='15');
  assert.deepEqual(await page.evaluate(()=>window.__queries.sort()),['COM3','COM7']);
 
+ // In a short window, the operator must be able to stop a run while reading results.
+ await page.setViewportSize({width:1024,height:700});
+ const buttonNamed=name=>page.getByRole('button',{name,exact:true});
+ await buttonNamed('高级工具').click();
+ await buttonNamed('稳定性验证').click();
+ await page.getByText('场景序列（多步用例）',{exact:true}).click();
+ await page.locator('.sc-flow-row .n-select').click();
+ await page.locator('.n-base-select-option').filter({hasText:'入网连通性检查'}).click();
+ await buttonNamed('开始压测').click();
+ await buttonNamed('继续运行').click();
+ await buttonNamed('停止').waitFor();
+ await page.locator('.stress').evaluate(el=>el.scrollTop=el.scrollHeight);
+ const row=await page.locator('.duration-switch .n-radio-button').evaluateAll(els=>els.map(el=>el.getBoundingClientRect().top));
+ assert.equal(row.length,2);
+ assert.equal(row[0],row[1]);
+ const bounds=await page.locator('.stress').boundingBox();
+ const stop=await buttonNamed('停止').boundingBox();
+ assert(stop.y>=bounds.y && stop.y+stop.height<=bounds.y+bounds.height);
+ await screenshot('dark-stress-running.png');
+ await buttonNamed('停止').click();
+ await buttonNamed('导出报告').waitFor();
+ await page.locator('.head-actions').filter({hasText:'已停止'}).waitFor();
  assert.deepEqual(errors,[]);
  const screenshots=(await readdir(output)).filter(name=>name.endsWith('.png')).length;
- await writeFile(path.join(output,'result.json'), JSON.stringify({passed:true, fixture:true, commit:process.env.GITHUB_SHA, checks:['workspace backup validation and restore', 'guarded compare query and log restoration', 'draft isolation', 'drag, favorite and preview', '20k virtual rows, pause and literal filters', 'port memory', 'connection with custom settings', 'diagnostic result', 'AI draft handoff without sending', 'compact layout', 'compact heading and log height', 'single-device tab removal', 'empty panel stays closed', 'saved commands open automatically', 'dual-port automatic collapse', 'floating panel preserves terminal width', 'panel Escape returns focus', 'wide inline layout', 'explicit closed preference survives resize', 'device state and available actions', 'dark text contrast', 'settings failure preserves draft and saved state', 'settings retry applies saved state', 'partial group close retains state and retries', 'quick save failure retains edits and retries', 'AI is unverified until a successful test', 'AI failed connection retries without sending device logs'], screenshots, compact, dual, contrast},null,2));
+ await writeFile(path.join(output,'result.json'), JSON.stringify({passed:true, fixture:true, commit:process.env.GITHUB_SHA, checks:['compact scenario controls and visible stop during scroll','scenario cancellation completes','workspace backup validation and restore', 'guarded compare query and log restoration', 'draft isolation', 'drag, favorite and preview', '20k virtual rows, pause and literal filters', 'port memory', 'connection with custom settings', 'diagnostic result', 'AI draft handoff without sending', 'compact layout', 'compact heading and log height', 'single-device tab removal', 'empty panel stays closed', 'saved commands open automatically', 'dual-port automatic collapse', 'floating panel preserves terminal width', 'panel Escape returns focus', 'wide inline layout', 'explicit closed preference survives resize', 'device state and available actions', 'dark text contrast', 'settings failure preserves draft and saved state', 'settings retry applies saved state', 'partial group close retains state and retries', 'quick save failure retains edits and retries', 'AI is unverified until a successful test', 'AI failed connection retries without sending device logs'], screenshots, compact, dual, contrast},null,2));
  console.log(`Visual preview flows passed: connected fixture, diagnosis, AI handoff, ${screenshots} screenshots; no hardware used.`);
 }catch(error){
  await page.screenshot({path:path.join(output,'failure.png')}).catch(()=>{});

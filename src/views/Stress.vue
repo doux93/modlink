@@ -533,7 +533,7 @@ ${conclusion ? `<div class="concl"><b>结论：</b>${esc(conclusion)}</div>` : "
       </div>
       <!-- 操作按钮固定在页头：任何模式、任何滚动位置都可见 -->
       <div class="head-actions">
-        <n-tag size="small" :type="running ? 'warning' : 'default'" :bordered="false">{{ statusText }}</n-tag>
+        <n-tag size="small" :type="running ? 'warning' : failed ? 'error' : 'default'" :bordered="false">{{ statusText }}</n-tag>
         <n-button v-if="(mode === 'single' ? report : scReport) && !running" size="small" secondary :loading="exporting" @click="exportReport">导出报告</n-button>
         <n-button v-if="!running" type="primary" :disabled="!!invalidPlan || confirming || !portOptions.length || (mode === 'scenario' && (!scFlowId || !!scenarioBlockReason))" @click="start">
           <template #icon><AppIcon :icon="Play" :size="14" /></template>
@@ -628,12 +628,12 @@ ${conclusion ? `<div class="concl"><b>结论：</b>${esc(conclusion)}</div>` : "
         </div>
 
         <div class="scenario-params">
-          <label class="duration-option"><span>运行方式</span>
-            <n-radio-group v-model:value="scDurationMode" size="small" :disabled="running || confirming" class="duration-switch">
+          <div class="duration-option"><span>运行方式</span>
+            <n-radio-group v-model:value="scDurationMode" aria-label="运行方式" size="small" :disabled="running || confirming" class="duration-switch">
               <n-radio-button value="count">按轮数</n-radio-button>
               <n-radio-button value="time">长稳时长</n-radio-button>
             </n-radio-group>
-          </label>
+          </div>
           <label><span>{{ scDurationMode === 'count' ? '测试轮数' : '持续时长' }}</span>
             <n-input-number v-if="scDurationMode === 'count'" v-model:value="scIterations" :min="1" :max="10000" :step="50" :disabled="running || confirming" />
             <n-input-number v-else v-model:value="scHours" :min="0.5" :max="24" :step="0.5" :disabled="running || confirming"><template #suffix>小时</template></n-input-number>
@@ -669,7 +669,7 @@ ${conclusion ? `<div class="concl"><b>结论：</b>${esc(conclusion)}</div>` : "
     <n-alert v-if="invalidPlan" type="warning" :bordered="false" role="alert">{{ invalidPlan }}</n-alert>
     <div class="progress-line">
       <div class="progress-caption"><span>{{ lastRun ? lastRun.port + (running ? " · " : " · 上次测试 · ") : "" }}执行进度</span><b>{{ progress.toFixed(0) }}%</b></div>
-      <div class="progress-track"><span :style="{ width: `${progress}%` }" /></div>
+      <div class="progress-track" :class="{ 'has-failure': failed > 0 }"><span :style="{ width: `${progress}%` }" /></div>
     </div>
     <section class="metrics">
       <div><b>{{ completed.toLocaleString() }}</b><span>已完成 / {{ plannedDisplay }}</span></div>
@@ -736,10 +736,20 @@ ${conclusion ? `<div class="concl"><b>结论：</b>${esc(conclusion)}</div>` : "
 </template>
 
 <style scoped>
-.stress { flex: 1; min-width: 0; overflow-y: auto; padding: 20px 28px 32px; }
-.stress-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; max-width: 1180px; margin-bottom: 16px; }
-h2 { font-size: 18px; }
-.sub { margin-top: 4px; font-size: 13px; opacity: 0.6; }
+.stress { scroll-padding-top: 110px; flex: 1; min-width: 0; overflow-y: auto; padding: 20px 28px 32px; }
+.stress-head {
+  position: sticky;
+  top: -20px;
+  z-index: 5;
+  background: var(--surface-base);
+  padding-block: 12px;
+  margin-top: -12px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+  gap: 16px; max-width: 1180px; margin-bottom: 16px;
+}
+h2 { margin: 0; font-size: 18px; }
+.sub { margin: 4px 0 0; font-size: 13px; opacity: 0.6; }
 .head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .control-panel { max-width: 1180px; padding: 16px 18px 18px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--surface-raised); }
 .mode-row { display: flex; align-items: flex-end; gap: 16px; margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px solid var(--border-subtle); flex-wrap: wrap; }
@@ -767,13 +777,13 @@ h2 { font-size: 18px; }
 .flow-summary .verified { color: var(--status-success); opacity: 1; }
 .flow-summary .unverified { color: var(--status-warning); opacity: 1; }
 .scenario-params { display: grid; grid-template-columns: minmax(180px, 1.3fr) repeat(4, minmax(120px, 1fr)); gap: 14px 16px; padding-top: 15px; border-top: 1px solid var(--border-subtle); }
-.scenario-params label { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.scenario-params label > span { font-size: 12px; opacity: .65; }
+.scenario-params > label, .duration-option { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.scenario-params > label > span, .duration-option > span { font-size: 12px; opacity: .65; }
 .recovery-block { padding-top: 15px; border-top: 1px solid var(--border-subtle); }
 .recovery-controls { display: flex; align-items: flex-start; gap: 10px; }
 .recovery-controls .n-input { flex: 1; min-width: 0; }
-.duration-switch { display: grid !important; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
-.duration-switch :deep(.n-radio-button) { width: 100%; min-width: 0; justify-content: center; }
+.duration-switch { display: flex !important; width: 100%; align-items: stretch; }
+.duration-switch :deep(.n-radio-button) { flex: 1 1 0; min-width: 0; justify-content: center; }
 .duration-switch :deep(.n-radio-button__label) { width: 100%; padding-inline: 8px; overflow: hidden; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
 .recovery-wrap { display: flex; flex-direction: column; gap: 6px; }
 .warn-option { justify-content: flex-start; }
@@ -781,20 +791,21 @@ h2 { font-size: 18px; }
 .run-options { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; padding-bottom: 4px; flex-wrap: wrap; }
 .run-options .hint { font-size: 11px; opacity: 0.45; }
 .progress-line { max-width: 1180px; margin: 18px 0 10px; }
-.progress-caption { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 7px; font-size: 11px; opacity: .58; }
+.progress-caption { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 7px; font-size: 12px; color: var(--text-secondary); }
 .progress-caption b { font-variant-numeric: tabular-nums; font-weight: 600; }
 .status-tag { display: inline-block; font-size: 12px; opacity: .6; margin-bottom: 6px; }
 .progress-track { height: 5px; overflow: hidden; border-radius: 3px; background: var(--border-subtle); }
 .progress-track span { display: block; height: 100%; border-radius: inherit; background: var(--status-success); transition: width .2s ease; }
+.progress-track.has-failure span { background: var(--status-warning); }
 .metrics { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); max-width: 1180px; margin-top: 14px; padding: 0 14px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--surface-raised); }
 .metrics > div { position: relative; min-width: 0; padding: 15px 12px; }
 .metrics > div + div::before { position: absolute; top: 15px; bottom: 15px; left: 0; width: 1px; background: var(--border-subtle); content: ""; }
-.metrics b { display: block; font-size: 19px; font-weight: 650; }
+.metrics b { display: block; font-size: clamp(15px, 1.5vw, 19px); overflow-wrap: anywhere; font-weight: 650; }
 .metrics span { display: block; margin-top: 2px; font-size: 12px; opacity: .6; }
 .metrics .pass b { color: var(--status-success); }
 .metrics .fail b { color: var(--status-danger); }
-.conclusion { max-width: 1180px; margin: 14px 0; padding: 12px 16px; border-left: 3px solid var(--status-warning); background: var(--status-warning-soft); color: var(--status-warning); font-size: 13px; }
-.conclusion b { color: var(--status-warning); }
+.conclusion { max-width: 1180px; margin: 14px 0; padding: 12px 16px; border-left: 3px solid var(--status-warning); background: var(--status-warning-soft); color: var(--text-primary); font-size: 13px; }
+.conclusion b { margin-right: 8px; }
 .step-stats { max-width: 1180px; margin-top: 20px; }
 .step-stats table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .step-stats th, .step-stats td { border-bottom: 1px solid var(--border-subtle); padding: 7px 8px; text-align: left; color: var(--text-primary); }
@@ -814,6 +825,7 @@ h2 { font-size: 18px; }
 .empty { padding: 36px 0; text-align: center; opacity: .45; }
 @media (max-width: 900px) {
   .stress { padding: 16px 18px 28px; }
+  .stress-head { top: -16px; }
   .setup { grid-template-columns: repeat(2, minmax(150px, 1fr)); }
   .command, .pattern { grid-column: span 2; }
   .scenario-params { grid-template-columns: repeat(2, minmax(150px, 1fr)); }
@@ -824,7 +836,7 @@ h2 { font-size: 18px; }
 }
 @media (max-width: 620px) {
   .stress { padding: 14px 12px 24px; }
-  .stress-head { align-items: flex-start; }
+  .stress-head { top: -14px; align-items: flex-start; }
   .head-actions { width: 100%; }
   .control-panel { padding: 12px; }
   .mode-tabs, .port-pick { width: 100%; }
