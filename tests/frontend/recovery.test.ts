@@ -75,3 +75,12 @@ it("rejects log channels and closing sessions at target selection", () => {
   s.sessions[0].closing=true;
   expect(()=>s.executionTarget("A")).toThrow("未连接");
 });
+
+it("redacts IPv6 and spaced credential labels without hiding a clock time", () => {
+  const sensitive = { ...step, title:"卡号 123456789012345", detail:"当前 IP: 2001:db8::1",
+    reason:"12:30:01 password = example", suggestion:"api_key : value42" };
+  for (const summary of [summaryForAI([sensitive]), diagnosticHtml({...report,steps:[sensitive]},meta)]) {
+    expect(summary).toContain("12:30:01");
+    for (const token of ["2001:db8", "example", "123456789012345", "value42"]) expect(summary).not.toContain(token);
+  }
+});

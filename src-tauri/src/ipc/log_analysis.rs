@@ -2,7 +2,7 @@ use crate::core::serial::SerialManager;
 use crate::ipc::common::validate_output_path;
 use crate::types::Knowledge;
 use modulink_core::log_analysis::{
-    analyze_at_log, analyze_raw_log, parse_exported_log, LogAnalysisReport, LogFrame,
+    analyze_at_log, analyze_log_text, analyze_raw_log, LogAnalysisReport, LogFrame,
 };
 use tauri::State;
 
@@ -11,7 +11,9 @@ pub async fn analyze_log(
     manager: State<'_, SerialManager>,
     knowledge: State<'_, Knowledge>,
     port: String,
+    session_generation: Option<u64>,
     log_port: Option<String>,
+    log_generation: Option<u64>,
     file_path: Option<String>,
 ) -> Result<LogAnalysisReport, String> {
     let (error_codes, log_patterns) = {
@@ -22,64 +24,56 @@ pub async fn analyze_log(
         )
     };
 
-    // 采集数据放在 async 端（快），CPU 密集的分析放 spawn_blocking（不阻塞 runtime）
-    let at_frames: Vec<LogFrame> = if let Some(path) = &file_path {
-        let path = validate_output_path(path, &["txt", "log"])?;
-        let content = std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败: {e}"))?;
-        parse_exported_log(&content)
+    let source = file_path
+        .as_deref()
+        .map(|p| validate_output_path(p, &["txt", "log"]))
+        .transpose()?;
+    let session = if source.is_none() {
+        Some(manager.get_generation(&port, session_generation.ok_or("请重新选择 AT 口")?)?)
     } else {
-        let session = manager.get(&port)?;
-        session
-            .history_snapshot()
-            .into_iter()
-            .map(|f| LogFrame {
-                ts: f.ts,
-                dir: f.dir,
-                text: f.text,
-            })
-            .collect()
+        None
     };
-
-    let raw_frames: Option<Vec<LogFrame>> = if file_path.is_none() {
-        log_port.and_then(|lp| {
-            manager.get(&lp).ok().map(|session| {
-                session
-                    .history_snapshot()
-                    .into_iter()
-                    .map(|f| LogFrame {
-                        ts: f.ts,
-                        dir: f.dir,
-                        text: f.text,
-                    })
-                    .collect()
-            })
-        })
+    let log = if let (None, Some(name)) = (&source, log_port) {
+        Some(manager.get_generation(&name, log_generation.ok_or("请重新选择日志口")?)?)
     } else {
         None
     };
 
-    // CPU 密集分析在阻塞线程执行，避免卡住 async runtime 导致其他命令（如关串口）无响应
-    let report = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let lookup =
-            |code_type: &str, code: u32| -> Option<modulink_core::knowledge::ErrorCodeEntry> {
-                error_codes.get(&format!("{code_type}:{code}")).cloned()
-            };
-        let mut report = LogAnalysisReport {
-            at: None,
-            raw: None,
-        };
-        if !at_frames.is_empty() {
-            report.at = Some(analyze_at_log(&at_frames, &lookup));
-        }
-        if let Some(rf) = raw_frames {
-            if !rf.is_empty() {
-                report.raw = Some(analyze_raw_log(&rf, &log_patterns));
+            |code_type: &str, code: u32| error_codes.get(&format!("{code_type}:{code}")).cloned();
+        if let Some(path) = source {
+            use std::io::Read;
+            const LIMIT: u64 = 40 * 1024 * 1024;
+            let mut content = String::new();
+            std::fs::File::open(path)
+                .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut content))
+                .map_err(|e| format!("读取日志失败，请检查路径及 UTF-8 编码。{e}"))?;
+            if content.len() as u64 > LIMIT || content.lines().take(500_001).count() > 500_000 {
+                return Err("单次分析最多支持 40 MiB、50 万行，请分段导入".to_string());
             }
+            return Ok(analyze_log_text(&content, &log_patterns, &lookup));
         }
-        report
+        let frames = |s: std::sync::Arc<crate::core::serial::Session>| {
+            s.history_snapshot()
+                .into_iter()
+                .map(|f| LogFrame {
+                    ts: f.ts,
+                    dir: f.dir,
+                    text: f.text,
+                })
+                .collect::<Vec<_>>()
+        };
+        let at = session
+            .map(frames)
+            .filter(|v| !v.is_empty())
+            .map(|v| analyze_at_log(&v, &lookup));
+        let raw = log
+            .map(frames)
+            .filter(|v| !v.is_empty())
+            .map(|v| analyze_raw_log(&v, &log_patterns));
+        Ok(LogAnalysisReport { at, raw })
     })
     .await
-    .map_err(|e| format!("分析任务异常: {e}"))?;
-
-    Ok(report)
+    .map_err(|e| format!("分析任务异常: {e}"))?
 }

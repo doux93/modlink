@@ -336,10 +336,10 @@ export const useSerialStore = defineStore("serial", {
     clear() {
       if (this.activePort) this.framesByPort[this.activePort] = [];
     },
-    async importLegacy(path: string) {
-      if (!this.quickLoaded) throw new Error("请先读取或恢复快捷指令，未覆盖原文件");
-      this.quickCmds = await invoke<QuickCmdsFile>("import_legacy", { path });
-      this.persistQuickCmds();
+    async replaceQuickCmds(file: QuickCmdsFile, revision: number) {
+      const { persistenceFor } = await import("../services/quickCommandPersistence");
+      if (this.quickClosing) throw new Error("正在关闭工作区");
+      await persistenceFor(this).replace(file, revision);
     },
     async loadQuickCmds(restore = false) {
       const { persistenceFor } = await import("../services/quickCommandPersistence");

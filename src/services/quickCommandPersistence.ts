@@ -62,6 +62,21 @@ export function createPersistence(state: QuickWorkspace) {
   }
   return {
     read, flush,
+    // Imports and restores use the same queue as autosave and native close.
+    // Write the current revision first so the automatic backup is up to date.
+    async replace(file: QuickCmdsFile, revision: number) {
+      await flush();
+      if (!state.quickLoaded || state.quickLoading || saving || revision !== state.quickRevision ||
+          state.quickSavedRevision !== revision) throw new Error("配置已变化，请重新选择文件");
+      state.quickSaving = state.quickLoading = true;
+      saving = Promise.resolve().then(async () => {
+        await invoke("save_quickcmds", { data: file });
+        state.quickCmds = file;
+        state.quickSavedRevision = ++state.quickRevision;
+        state.quickError = "";
+      }).finally(() => { state.quickLoading = state.quickSaving = false; saving = undefined; });
+      return saving;
+    },
     schedule() {
       clearTimeout(timer);
       timer = setTimeout(() => { void flush().catch(() => {}); }, 800);

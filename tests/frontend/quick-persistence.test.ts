@@ -36,6 +36,33 @@ describe("quick command persistence", () => {
     invoke.mockResolvedValue(null); await persistence.flush();
     expect(state.quickSavedRevision).toBe(1); expect(state.quickError).toBe("");
   });
+  it("serializes replacement after dirty edits and blocks close until the write completes", async () => {
+    const { state, persistence } = setup();
+    let finish!: () => void;
+    invoke.mockResolvedValueOnce(null).mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const replacement = { ...state.quickCmds!, name: "restored" };
+    const pending = persistence.replace(replacement, 1);
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    expect(invoke.mock.calls.map(call => call[1].data.name)).toEqual(["original", "restored"]);
+    expect(state.quickCmds?.name).toBe("original");
+    expect(state.quickSaving).toBe(true);
+    const closing = persistence.flush();
+    finish(); await Promise.all([pending, closing]);
+    expect(state.quickCmds?.name).toBe("restored");
+    expect(state.quickSavedRevision).toBe(2);
+    expect(state.quickLoading).toBe(false);
+  });
+  it("keeps current commands on a stale preview or failed replacement and permits retry", async () => {
+    const { state, persistence } = setup();
+    const file = { ...state.quickCmds!, name: "incoming" };
+    invoke.mockResolvedValueOnce(null).mockRejectedValueOnce(Error("disk full")).mockResolvedValue(null);
+    await expect(persistence.replace(file, 0)).rejects.toThrow("配置已变化");
+    await expect(persistence.replace(file, 1)).rejects.toThrow("disk full");
+    expect(state.quickCmds!.name).toBe("original");
+    expect(state.quickSaving).toBe(false);
+    await persistence.replace(file, 1);
+    expect(state.quickCmds!.name).toBe("incoming");
+  });
   it("blocks edits after an unreadable file until a load or explicit recovery succeeds", async () => {
     const { state, persistence } = setup(); state.quickRevision = 0; state.quickCmds = null;
     invoke.mockRejectedValueOnce(new Error("malformed JSON"));

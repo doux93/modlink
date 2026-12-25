@@ -3,11 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { mount, flushPromises, type VueWrapper } from "@vue/test-utils";
 import { defineComponent } from "vue";
-import { NConfigProvider, NMessageProvider, NDialogProvider, NSelect } from "naive-ui";
+import { NConfigProvider, NMessageProvider, NDialogProvider, NSelect, NInputNumber, NTabs } from "naive-ui";
 import Connection from "../../src/components/DeviceConnectionDialog.vue";
 import DeviceContextBar from "../../src/components/DeviceContextBar.vue";
 import Console from "../../src/views/Console.vue";
 import LogAnalysis from "../../src/views/LogAnalysis.vue";
+import Stress from "../../src/views/Stress.vue";
 import Diagnosis from "../../src/views/Diagnosis.vue";
 import Welcome from "../../src/components/onboarding/WelcomeOverlay.vue";
 import { useSerialStore } from "../../src/stores/serial";
@@ -306,4 +307,80 @@ it("never presents a cancelled report as a device fault, even with late step eve
   await flushPromises();
   expect(wrapper!.get(".result-review").text()).toContain("检查已取消");
   expect(wrapper!.get(".result-review").text()).not.toContain("发现故障");
+});
+
+it("previews legacy imports and keeps original commands after cancellation or a failed write", async () => {
+  const serial = setup(Console);
+  serial.quickCmds = {schema:"modulink/quickcmds@1",name:"before",warnings:[],loop:{times:1,interval_ms:300},
+    groups:[{name:"original",items:[{text:"AT",note:"",format:"text",selected:false,append_newline:true}]}]};
+  (await button("展开快捷指令")).click();
+  mocks.open.mockResolvedValue("new.ini");
+  const incoming = {...serial.quickCmds, name:"new"};
+  mocks.invoke.mockResolvedValueOnce(incoming);
+  (await button("导入老 ini")).click();
+  (await button("取消")).click();
+  expect(serial.quickCmds.name).toBe("before");
+  expect(mocks.invoke).toHaveBeenCalledTimes(1);
+  mocks.invoke.mockResolvedValueOnce(incoming).mockRejectedValueOnce(Error("disk full")).mockResolvedValue(null);
+  (await button("导入老 ini")).click();
+  (await button("确认导入")).click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("disk full"));
+  expect(serial.quickCmds.name).toBe("before");
+  (await button("确认导入")).click();
+  await vi.waitFor(() => expect(serial.quickCmds?.name).toBe("new"));
+  expect(serial.quickDirty).toBe(false);
+});
+
+it("rechecks a changed flow after confirmation before starting a diagnosis", async () => {
+  const serial = setup(Diagnosis, true);
+  serial.knowledge!.flows[0].execution_mode = "mutating";
+  (await button("开始检查")).click();
+  const run = await button("确认并运行");
+  serial.knowledge!.flows = [flow()];
+  run.click(); await flushPromises();
+  expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === "run_diagnostic")).toBe(false);
+  expect(document.body.textContent).toContain("检查流程已更新");
+});
+
+it("keeps original source and filters after switching log inputs and a failed retry", async () => {
+  const serial = setup(LogAnalysis, true);
+  serial.deviceGroups.push({id:"A",name:"A",atPort:"COM_A",logPort:"COM_B"});
+  wrapper!.findAllComponents(NSelect)[0].vm.$emit("update:value", "COM_A");
+  mocks.invoke.mockResolvedValueOnce({at:null,raw:{total_lines:2,summary:"sample",events:[]}});
+  (await button("分析")).click(); await flushPromises();
+  expect(mocks.invoke).toHaveBeenCalledWith("analyze_log", expect.objectContaining({sessionGeneration:7, logGeneration:9}));
+  await wrapper!.get(".report-filters input").setValue("query");
+  wrapper!.findAllComponents(NSelect)[1].vm.$emit("update:value", null);
+  mocks.invoke.mockRejectedValueOnce(Error("port closed"));
+  (await button("分析")).click(); await flushPromises();
+  expect(wrapper!.get(".source-label").text()).toContain("COM_A + COM_B");
+  expect((wrapper!.get(".report-filters input").element as HTMLInputElement).value).toBe("query");
+});
+
+it("uses the new scenario settings for confirmation but retains the old report until confirmed", async () => {
+  setup(Stress, true);
+  await flushPromises();
+  wrapper!.getComponent(NTabs).vm.$emit("update:value", "scenario");
+  await flushPromises();
+  wrapper!.findAllComponents(NSelect)[1].vm.$emit("update:value","network_attach");
+  const count = wrapper!.findAllComponents(NInputNumber)[0];
+  count.vm.$emit("update:value", 3);
+  (await button("开始压测")).click();
+  const accept = await button("继续运行");
+  expect(document.body.textContent).toContain("3 轮");
+  mocks.invoke.mockResolvedValueOnce({flow_name:"network",flow_id:"network_attach",planned:3,completed:2,passed:1,failed:1,
+    elapsed_ms:500,avg_latency_ms:250,p95_latency_ms:260,step_stats:[],failure_clusters:[],failures:[],
+    recovery_attempts:0,recovery_failures:0,cancelled:true,failures_truncated:true});
+  accept.click(); await flushPromises();
+  expect(mocks.invoke).toHaveBeenCalledWith("run_scenario_stress_test",expect.objectContaining({config:expect.objectContaining({iterations:3})}));
+  count.vm.$emit("update:value", null);
+  expect((await button("开始压测")).disabled).toBe(true);
+  count.vm.$emit("update:value", 12);
+  (await button("开始压测")).click(); await flushPromises();
+  expect(document.body.textContent).toContain("12 轮");
+  (await button("取消")).click();
+  mocks.save.mockResolvedValue("summary.html");
+  (await button("导出报告")).click(); await flushPromises();
+  const html = mocks.invoke.mock.calls.find(([name])=>name==="save_text_file")![1].content;
+  for (const text of ["计划 3 轮", "结果不完整", "失败明细已截断", "50.00%"]) expect(html).toContain(text);
 });

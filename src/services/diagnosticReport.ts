@@ -11,10 +11,13 @@ export function priorityIssue(steps: StepReport[]) {
 }
 
 // Exclude raw traffic from summaries, including values interpolated into common fields.
-function clean(value: string) {
-  return value.replace(/\d{12,}/g, "[设备标识]")
+export function clean(value: string) {
+  return value
+    .replace(/(?<![\w:])(?:[0-9a-f]{0,4}:){2,8}[0-9a-f]{0,4}(?![\w:])/gi, token =>
+      token.includes("::") || token.split(":").length === 8 ? "[IP]" : token)
+    .replace(/\d{12,}/g, "[设备标识]")
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[IP]")
-    .replace(/(?:AT\+CPIN=|password[=:]|api[_-]?key[=:])[^\r\n]*/gi, "[已隐藏]");
+    .replace(/(?:AT\+CPIN\s*=|(?:password|api[_-]?key)\s*[=:])[^\r\n]*/gi, "[已隐藏]");
 }
 
 export function summaryForAI(steps: StepReport[]) {
@@ -47,7 +50,7 @@ export function diagnosticHtml(r: DiagReport, meta: {
     .map(
       (s) => `
     <div class="step">
-      <div class="head" style="color:${color[s.result]}">${ICON_GLYPH[s.result] ?? "?"} ${esc(s.title)}
+      <div class="head" style="color:${color[s.result]}">${ICON_GLYPH[s.result] ?? "?"} ${esc(clean(s.title))}
         <small>${s.elapsed_ms} ms</small></div>
       ${s.detail ? `<div class="detail">${esc(clean(s.detail))}</div>` : ""}
       ${s.reason ? `<div class="reason">原因：${esc(clean(s.reason))}</div>` : ""}
@@ -74,8 +77,8 @@ pre{background:#f6f8fa;border-radius:6px;padding:8px 10px;font-size:12px;overflo
 
 </style></head><body>
 <h1>设备诊断报告</h1>
-<div class="meta">工具：ModuLink Studio ｜ 流程：${esc(r.flow_name)} ｜ 端口：${esc(meta.port)}
- ｜ 型号：${esc(meta.profile)} ｜ 时间：${new Date(meta.started).toLocaleString("zh-CN")}</div>
+<div class="meta">工具：ModuLink Studio ｜ 流程：${esc(clean(r.flow_name))} ｜ 端口：${esc(meta.port)}
+ ｜ 型号：${esc(clean(meta.profile))} ｜ 时间：${new Date(meta.started).toLocaleString("zh-CN")}</div>
 <div class="overall">${ICON_GLYPH[status] ?? ""} ${esc(meta.result)}</div>
 <div class="meta">检查项：${r.steps.length} ｜ 通过：${summary.pass} ｜ 警告：${summary.warn} ｜ 失败：${summary.fail} ｜ 耗时：${esc(meta.duration)}</div>
 <div class="meta">跳过 ${summary.skip} 项 · ${meta.includeRaw ? "含原始通信内容，请妥善保管" : "摘要报告，已省略原始通信内容"}</div>

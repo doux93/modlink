@@ -81,4 +81,4 @@ AI 网络取消与桌面验收流程见 [第三轮优化说明](docs/desktop-val
 
 ## 串口稳定性回归
 
-Linux 下执行 `cargo test --locked --manifest-path tests/serial_pty/Cargo.toml`，使用虚拟终端运行生产串口代码，覆盖 100 次关闭重开、四口并发、半包、断开、取消和迟到回复。Windows 实机验收见 [0.2.0 测试清单](docs/stability-0.2.0-beta.1.md)。
+Linux 下执行 `cargo test --locked --manifest-path tests/serial_pty/Cargo.toml`，使用虚拟终端运行生产串口代码，覆盖 100 次关闭重开、四口并发、半包、断开、取消和迟到回复。Windows 实机验收见 [0.2.0 测试清单](docs/stability-0.2.0-beta.4.md)。

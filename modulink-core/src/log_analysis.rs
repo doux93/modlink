@@ -221,13 +221,9 @@ pub fn analyze_at_log(
     let mut error_count = 0u32;
 
     for (idx, inter) in interactions.iter().enumerate() {
-        let is_error = inter.final_code == "ERROR"
-            || inter.final_code == "TIMEOUT"
-            || inter.final_code.starts_with("+CME ERROR")
-            || inter.final_code.starts_with("+CMS ERROR")
-            || inter.final_code == "NO CARRIER";
-
-        if !is_error {
+        // Every recognized final other than OK (including BUSY and
+        // ABORTED) is a failed interaction, as is an inferred timeout.
+        if inter.final_code == "OK" {
             continue;
         }
         error_count += 1;
@@ -310,18 +306,13 @@ fn pair_interactions(frames: &[LogFrame]) -> Vec<Interaction> {
                 final_code: String::new(),
                 raw_lines: Vec::new(),
             });
-        } else {
-            // rx 行
-            let final_code = classify_final(text);
-            if let Some(inter) = current.as_mut() {
-                if let Some(fc) = &final_code {
-                    inter.final_code = fc.clone();
-                    inter.raw_lines.push(text.to_string());
-                } else {
-                    inter.raw_lines.push(text.to_string());
-                }
+        } else if let Some(mut inter) = current.take() {
+            inter.raw_lines.push(text.to_string());
+            if let Some(code) = classify_final(text) {
+                inter.final_code = code;
+                result.push(inter);
             } else {
-                // 无挂起请求的 rx 行：可能是 URC，跳过
+                current = Some(inter);
             }
         }
     }
@@ -429,36 +420,33 @@ pub struct LogAnalysisReport {
 
 // ---------------------------------------------------------------- 解析导出文件
 
-/// 解析 export_session_log 导出的文本格式：[ts] >>/<< text
+/// Keep raw modem lines (including bracketed module names) intact.
+/// Only a numeric timestamp introduces a ModuLink recording header.
 pub fn parse_exported_log(content: &str) -> Vec<LogFrame> {
-    let mut frames = Vec::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // 格式: [1700000000000] >> AT+CSQ  或  [1700000000000] << +CSQ: 23,0
-        if let Some(rest) = line.strip_prefix('[') {
-            if let Some(end) = rest.find(']') {
-                let ts_str = &rest[..end];
-                let after = rest[end + 1..].trim();
-                let ts = ts_str.parse::<i64>().unwrap_or(0);
-                let (dir, text) = if after.starts_with(">>") {
-                    ("tx", after[2..].trim())
-                } else if after.starts_with("<<") {
-                    ("rx", after[2..].trim())
-                } else {
-                    ("rx", after)
-                };
-                frames.push(LogFrame {
-                    ts,
-                    dir: dir.into(),
-                    text: text.into(),
-                });
-            }
-        }
-    }
-    frames
+    content.trim_start_matches('\u{feff}').lines().map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let header = line.strip_prefix('[').and_then(|rest| rest.split_once(']'))
+                .and_then(|(ts, rest)| Some((ts.parse::<i64>().ok()?, rest.trim_start())));
+            let (ts, dir, text) = match header {
+                Some((ts, rest)) if rest.starts_with(">>") => (ts, "tx", rest[2..].trim()),
+                Some((ts, rest)) if rest.starts_with("<<") => (ts, "rx", rest[2..].trim()),
+                Some((ts, _)) => (ts, "rx", line),
+                None => (0, "rx", line),
+            };
+            LogFrame { ts, dir: dir.into(), text: text.into() }
+        })
+        .collect()
+}
+
+pub fn analyze_log_text(
+    content: &str, patterns: &LogPatternStore,
+    lookup: &dyn Fn(&str, u32) -> Option<ErrorCodeEntry>,
+) -> LogAnalysisReport {
+    let frames = parse_exported_log(content);
+    let at = frames.iter().any(|f| f.dir == "tx").then(|| analyze_at_log(&frames, lookup));
+    let raw = (!frames.is_empty()).then(|| analyze_raw_log(&frames, patterns));
+    LogAnalysisReport { at, raw }
 }
 
 // ---------------------------------------------------------------- 测试
@@ -726,6 +714,35 @@ mod tests {
                 report.events.first().map(|e| &e.message)
             );
         }
+    }
+
+    #[test]
+    fn first_final_closes_the_request_and_busy_is_not_success() {
+        let frames = vec![
+            lf(1, "tx", "AT"), lf(2, "rx", "+CME ERROR: 10"), lf(3, "rx", "OK"),
+            lf(4, "tx", "AT"), lf(5, "rx", "OK"), lf(6, "rx", "ERROR"),
+            lf(7, "tx", "AT"), lf(8, "rx", "BUSY"),
+            lf(9, "tx", "AT"), lf(10, "rx", "ABORTED"),
+        ];
+        let report = analyze_at_log(&frames, &no_lookup);
+        assert_eq!((report.total_interactions, report.error_interactions), (4, 3));
+        assert_eq!(report.anomalies[0].raw_lines, vec!["+CME ERROR: 10"]);
+        assert_eq!(report.anomalies[1].final_code, "BUSY");
+        assert_eq!(report.anomalies[2].final_code, "ABORTED");
+    }
+
+    #[test]
+    fn offline_analysis_accepts_raw_and_mixed_recordings() {
+        let patterns = store_with("failed");
+        let raw = analyze_log_text("\u{feff}[USB] failed\r\nstartup failed", &patterns, &no_lookup);
+        assert!(raw.at.is_none());
+        let events = raw.raw.unwrap().events;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].raw_line, "[USB] failed");
+        assert_eq!(events[1].timestamp, 0);
+        let mixed = analyze_log_text("\u{feff}[1] >> AT\n[2] << ERROR\n[3] << failed", &patterns, &no_lookup);
+        assert_eq!(mixed.at.unwrap().error_interactions, 1);
+        assert_eq!(mixed.raw.unwrap().events[0].timestamp, 3);
     }
 
     #[test]

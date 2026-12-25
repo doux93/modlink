@@ -23,7 +23,7 @@ import {
   Lightbulb,
 } from "@lucide/vue";
 import { useAsyncAction } from "../composables/useAsyncAction";
-import { priorityIssue, summaryForAI, countResults, diagnosticHtml } from "../services/diagnosticReport";
+import { clean, priorityIssue, summaryForAI, countResults, diagnosticHtml } from "../services/diagnosticReport";
 import EmptyState from "../components/EmptyState.vue";
 import { useWorkspace } from "../composables/useWorkspace";
 import { useUiPrefs } from "../composables/useUiPrefs";
@@ -66,7 +66,8 @@ const steps = ref<StepReport[]>([]);
 const report = ref<DiagReport | null>(null);
 const expanded = ref<Set<string>>(new Set());
 const runId = ref("");
-const diagPort = computed(() => store.activeSession?.connected ? store.activePort : "");
+const diagPort = computed(() => store.activeSession?.connected && !store.activeSession.closing
+  && !store.deviceGroups.some(group => group.logPort === store.activePort) ? store.activePort : "");
 const startedAt = ref(0);
 const now = useRunClock(running);
 const diagProfile = computed(() => {
@@ -199,7 +200,7 @@ const elapsedMs = computed(() =>
     ? now.value - startedAt.value
     : steps.value.reduce((total, step) => total + step.elapsed_ms, 0)
 );
-const sameTarget = (context: RunContext) => store.activePort === context.target.port
+const sameTarget = (context: RunContext) => diagPort.value === context.target.port
   && store.activeSession?.connected === true && store.activeSession.generation === context.target.sessionGeneration
   && store.activeProfileId === context.profileId;
 const canReviewCurrent = computed(() => !!runContext.value && sameTarget(runContext.value));
@@ -211,7 +212,7 @@ onMounted(async () => {
   await store.init();
   // 画像变化（切端口/自动识别/热重载知识库）时刷新适用流程集合
   watch(
-    () => [diagProfile.value?.id, store.knowledge?.flows.length] as const,
+    () => [diagProfile.value?.id, store.knowledge] as const,
     () => refreshApplicable(),
     { immediate: true }
   );
@@ -259,6 +260,7 @@ function confirmFlow(context: RunContext): Promise<boolean> {
 async function start() {
   if (running.value || confirming.value) return;
   if (!diagPort.value || !selectedFlow.value) { connectDevice(); return; }
+  const selected = selectedFlow.value;
   const context: RunContext = {
     target: store.executionTarget(diagPort.value),
     flow: { ...selectedFlow.value, steps: [...selectedFlow.value.steps] },
@@ -270,6 +272,7 @@ async function start() {
     const allowUnverified = !context.flow.verified;
     if ((allowUnverified || context.flow.execution_mode !== "readonly") && !await confirmFlow(context)) return;
     if (!sameTarget(context)) { message.warning("当前设备已变化，请确认目标设备后重新开始检查"); return; }
+    if (selectedFlow.value !== selected) { message.warning("检查流程已更新，请核对后重新开始检查"); return; }
     steps.value = []; report.value = null; expanded.value = new Set();
     includeRaw.value = false;
     onlyIssues.value = false;
@@ -291,7 +294,7 @@ async function start() {
 function analyzeReport() {
   if (!report.value || !runContext.value || !canReviewCurrent.value) return;
   const context = runContext.value;
-  executions.pendingAiPrompt = `请分析这次设备诊断，区分已确认的问题与待验证原因，并建议下一项检查。\n设备：${context.target.port} · ${context.profileName}\n流程：${context.flow.name}\n结果：${overallText.value}\n\n`
+  executions.pendingAiPrompt = `请分析这次设备诊断，区分已确认的问题与待验证原因，并建议下一项检查。\n设备：${context.target.port} · ${clean(context.profileName)}\n流程：${clean(context.flow.name)}\n结果：${overallText.value}\n\n`
     + summaryForAI(report.value.steps);
   activeView.value = "ai";
 }

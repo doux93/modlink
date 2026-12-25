@@ -532,7 +532,10 @@ pub fn run_scenario_stress(
             cancelled = true;
             break;
         }
-        let success = report.overall == "pass" || (config.warn_as_pass && report.overall == "warn");
+        // An abort rule prevented a complete check, even if the last
+        // required step only emitted a warning.
+        let success = !report.aborted
+            && (report.overall == "pass" || (config.warn_as_pass && report.overall == "warn"));
 
         for step in &report.steps {
             if step.result == "skip" {
@@ -548,7 +551,9 @@ pub fn run_scenario_stress(
             failed += 1;
             let mut step_samples = Vec::new();
             for step in &report.steps {
-                if step.result != "fail" {
+                if step.result != "fail"
+                    && !(step.result == "warn" && (report.aborted || !config.warn_as_pass))
+                {
                     continue;
                 }
                 let kind = StressErrorKind::from_step(step);
@@ -588,7 +593,11 @@ pub fn run_scenario_stress(
                     final_code,
                     elapsed_ms: step.elapsed_ms,
                     error_kind: kind_str,
-                    reason: step.reason.clone(),
+                    reason: if step.reason.is_empty() {
+                        step.detail.clone()
+                    } else {
+                        step.reason.clone()
+                    },
                 });
             }
             // 延迟统计独立于失败明细收集——明细截断(100条)后统计不失真
@@ -970,6 +979,30 @@ mod tests {
             infer_recovery_commands(&flow),
             vec!["AT+MIPCLOSE=0".to_string()]
         );
+    }
+
+    #[test]
+    fn warnings_respect_policy_and_aborted_rounds_never_pass() {
+        for (abort, allow, passed) in [(true, true, 0), (false, false, 0), (false, true, 1)] {
+            let mut flow = one_step_flow();
+            let rule = &mut flow.steps[0].evaluate[0];
+            rule.result = "warn".into();
+            rule.abort = abort;
+            rule.reason = Some("SIM PIN".into());
+            let mut cfg = scenario_cfg(1);
+            cfg.warn_as_pass = allow;
+            let mut exec = MockExec {
+                outcomes: VecDeque::new(),
+            };
+            let r = run_scenario_stress(&flow, &cfg, &mut exec, &mut |_, _, _| {}, &mut || false)
+                .unwrap();
+            assert_eq!(r.passed, passed);
+            if passed == 0 {
+                assert_eq!(r.failed, 1);
+                assert_eq!(r.failures[0].steps[0].reason, "SIM PIN");
+                assert_eq!(r.failure_clusters[0].step_id, "s1");
+            }
+        }
     }
 
     #[test]

@@ -173,7 +173,7 @@ fn parse_sections(content: &str) -> BTreeMap<String, RawSection> {
 
 /// 导入老工具 ini，`name` 为默认配置名（一般取文件名）。
 pub fn import_legacy_ini(content: &str, name: &str) -> QuickCmdsFile {
-    let sections = parse_sections(content);
+    let sections = parse_sections(content.trim_start_matches('\u{feff}'));
     let mut warnings: Vec<String> = Vec::new();
 
     // 1. 全局设置
@@ -184,7 +184,7 @@ pub fn import_legacy_ini(content: &str, name: &str) -> QuickCmdsFile {
     if let Some(gs) = sections.get("globalSetting") {
         if let Some(v) = gs.entries.get("runTimes") {
             if let Ok(n) = v.trim().parse::<u32>() {
-                lp.times = n;
+                lp.times = n.max(1);
             }
         }
         if let Some(v) = gs.entries.get("delay") {
@@ -265,45 +265,34 @@ pub fn import_legacy_ini(content: &str, name: &str) -> QuickCmdsFile {
     }
 
     // 4. 按每 Tab 25 槽切分分组
-    let tab_count = if tab_names.is_empty() {
-        if max_slot == 0 {
-            0
-        } else {
-            (max_slot - 1) / SLOTS_PER_TAB + 1
-        }
-    } else {
-        let by_name = tab_names.keys().max().map(|m| m + 1).unwrap_or(0);
-        let by_slot = if max_slot == 0 {
-            0
-        } else {
-            (max_slot - 1) / SLOTS_PER_TAB + 1
-        };
-        by_name.max(by_slot)
-    };
-
-    let mut groups = Vec::new();
-    for t in 0..tab_count {
-        let lo = t * SLOTS_PER_TAB + 1;
-        let hi = lo + SLOTS_PER_TAB - 1;
-        let items: Vec<QuickCommand> = (lo..=hi).filter_map(|i| slots.get(&i).cloned()).collect();
-        let group_name = tab_names
-            .get(&t)
-            .cloned()
-            .unwrap_or_else(|| format!("Tab {}", t + 1));
-        // TabName 缺失且只有一个 Tab 时用文件名作组名
-        let group_name = if tab_names.is_empty() && tab_count == 1 {
-            name.to_string()
-        } else {
-            group_name
-        };
-        if items.is_empty() && tab_names.get(&t).is_none() {
-            continue; // 无名且全空的 Tab 不生成分组
-        }
-        groups.push(QuickCommandGroup {
-            name: group_name,
-            items,
-        });
+    // Iterate populated tabs only. A sparse or very large index must never
+    // cause a scan through every possible slot or overflow the range end.
+    let mut tabs: BTreeMap<u32, Vec<QuickCommand>> = BTreeMap::new();
+    for &tab in tab_names.keys() {
+        tabs.entry(tab).or_default();
     }
+    for (slot, command) in slots {
+        tabs.entry((slot - 1) / SLOTS_PER_TAB)
+            .or_default()
+            .push(command);
+    }
+    let groups = tabs
+        .into_iter()
+        .map(|(tab, items)| {
+            let group_name = if tab_names.is_empty() && max_slot <= SLOTS_PER_TAB {
+                name.to_string()
+            } else {
+                tab_names
+                    .get(&tab)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Tab {}", u64::from(tab) + 1))
+            };
+            QuickCommandGroup {
+                name: group_name,
+                items,
+            }
+        })
+        .collect();
 
     QuickCmdsFile {
         schema: "modulink/quickcmds@1".into(),
@@ -332,7 +321,7 @@ fn encode_value(s: &str) -> String {
             c => {
                 let mut units = [0u16; 2];
                 for u in c.encode_utf16(&mut units) {
-                    body.push_str(&format!("\\x{:x}", u));
+                    body.push_str(&format!("\\x{:04x}", u));
                 }
             }
         }
@@ -345,7 +334,18 @@ fn encode_value(s: &str) -> String {
 }
 
 /// 导出回老工具 ini 格式（给未迁移的同事/客户）。
-pub fn export_legacy_ini(file: &QuickCmdsFile) -> String {
+pub fn export_legacy_ini(file: &QuickCmdsFile) -> Result<String, String> {
+    if let Some(group) = file
+        .groups
+        .iter()
+        .find(|g| g.items.len() > SLOTS_PER_TAB as usize)
+    {
+        return Err(format!(
+            "「{}」有 {} 条指令，老版 INI 每组最多 25 条。请拆分分组或导出工作区备份。",
+            group.name,
+            group.items.len()
+        ));
+    }
     let mut out = String::new();
     out.push_str("[globalSetting]\n");
     out.push_str(&format!("runTimes={}\n", file.r#loop.times));
@@ -360,19 +360,20 @@ pub fn export_legacy_ini(file: &QuickCmdsFile) -> String {
 
     for (gi, g) in file.groups.iter().enumerate() {
         let base = gi as u32 * SLOTS_PER_TAB;
-        let mut used: Vec<u32> = Vec::new();
-        // 优先按原槽位放回，冲突/缺失则顺序填空位
-        for item in &g.items {
-            let slot_in_tab = item
-                .legacy_slot
-                .map(|s| (s - 1) % SLOTS_PER_TAB + 1)
-                .filter(|s| !used.contains(s))
-                .unwrap_or_else(|| {
-                    (1..=SLOTS_PER_TAB)
-                        .find(|s| !used.contains(s))
-                        .unwrap_or(SLOTS_PER_TAB)
-                });
-            used.push(slot_in_tab);
+        // Retain original gaps only when the slots still match the visible
+        // command order. After a move or insertion, compact the whole group.
+        let slots: Vec<u32> = g
+            .items
+            .iter()
+            .filter_map(|item| {
+                item.legacy_slot?
+                    .checked_sub(1)
+                    .map(|s| s % SLOTS_PER_TAB + 1)
+            })
+            .collect();
+        let preserve = slots.len() == g.items.len() && slots.windows(2).all(|w| w[0] < w[1]);
+        for (i, item) in g.items.iter().enumerate() {
+            let slot_in_tab = if preserve { slots[i] } else { i as u32 + 1 };
             let n = base + slot_in_tab;
             out.push_str(&format!("[{}]\n", n));
             out.push_str(&format!("cmd={}\n", encode_value(&item.text)));
@@ -388,7 +389,7 @@ pub fn export_legacy_ini(file: &QuickCmdsFile) -> String {
             out.push('\n');
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- 测试
@@ -406,7 +407,10 @@ mod tests {
         assert!(!command.favorite);
         command.favorite = true;
         let saved = serde_json::to_string(&command).unwrap();
-        assert_eq!(serde_json::from_str::<QuickCommand>(&saved).unwrap(), command);
+        assert_eq!(
+            serde_json::from_str::<QuickCommand>(&saved).unwrap(),
+            command
+        );
     }
 
     fn fixture(name: &str) -> String {
@@ -445,6 +449,7 @@ mod tests {
         for s in [
             r#"AT+MIPOPEN=0,"TCP","8.137.154.246",2046"#,
             "UDP测试",
+            "éA1ΩF🛠",
             "AT+CSQ",
             "含 空格 与,逗号",
         ] {
@@ -501,9 +506,39 @@ mod tests {
     }
 
     #[test]
+    fn sparse_sections_and_windows_bom_are_safe() {
+        let data = import_legacy_ini(
+            "\u{feff}[1]\ncmd=AT\n[4294967295]\ncmd=ATI\n[TabName]\n4294967295=last",
+            "sparse",
+        );
+        assert_eq!(data.groups.len(), 3);
+        assert_eq!(data.groups[0].items[0].text, "AT");
+        assert_eq!(data.groups[1].items[0].text, "ATI");
+        assert_eq!(data.groups[2].name, "last");
+    }
+
+    #[test]
+    fn legacy_export_respects_reordering_and_rejects_overflow() {
+        let mut file = import_legacy_ini("[2]\ncmd=AT\n[5]\ncmd=ATI", "items");
+        let original = export_legacy_ini(&file).unwrap();
+        assert!(original.contains("[2]") && original.contains("[5]"));
+        file.groups[0].items.reverse();
+        let exported = export_legacy_ini(&file).unwrap();
+        let copy = import_legacy_ini(&exported, "copy");
+        assert_eq!(copy.groups[0].items[0].text, "ATI");
+        assert_eq!(copy.groups[0].items[1].text, "AT");
+        let mut item = file.groups[0].items[0].clone();
+        item.legacy_slot = Some(0);
+        file.groups[0].items = vec![item.clone(); 25];
+        assert!(export_legacy_ini(&file).is_ok());
+        file.groups[0].items.push(item);
+        assert!(export_legacy_ini(&file).unwrap_err().contains("25"));
+    }
+
+    #[test]
     fn export_then_import_roundtrip() {
         let f = import_legacy_ini(&fixture("config.ini"), "config");
-        let ini = export_legacy_ini(&f);
+        let ini = export_legacy_ini(&f).unwrap();
         let f2 = import_legacy_ini(&ini, "config");
         let items = |x: &QuickCmdsFile| -> Vec<(String, String, bool)> {
             x.groups

@@ -22,6 +22,7 @@ const execStore = useExecutionStore();
 const message = useMessage();
 
 const report = ref<LogAnalysisReport | null>(null);
+const reportSource = ref("");
 const query = ref("");
 const severity = ref("");
 const from = ref("");
@@ -56,7 +57,11 @@ onMounted(async () => {
 
 onActivated(() => {
   const pendingPort = execStore.consumeLogPort();
-  if (pendingPort) atPort.value = pendingPort;
+  if (pendingPort && portOptions.value.some(o => o.value === pendingPort)) {
+    sourceMode.value = "serial";
+    atPort.value = pendingPort;
+  }
+  else if (!portOptions.value.length) sourceMode.value = "file";
   else if (!atPort.value && portOptions.value.some(o => o.value === store.activePort)) atPort.value = store.activePort;
 });
 
@@ -70,7 +75,7 @@ const portOptions = computed(() =>
 const logPortOptions = computed(() => {
   const grouped = store.deviceGroups.flatMap((g) => (g.logPort ? [g.logPort] : []));
   return store.sessions
-    .filter((s) => s.connected && grouped.includes(s.port))
+    .filter((s) => s.connected && !s.closing && grouped.includes(s.port))
     .map((s) => ({ label: `${s.port} (log)`, value: s.port }));
 });
 
@@ -101,34 +106,31 @@ async function pickFile() {
 }
 
 async function analyze() {
-  reset();
+  if (analyzing.value) return;
+  const file = sourceMode.value === "file" ? filePath.value : null;
+  if (file === "") { message.warning("请选择日志文件"); return; }
+  const port = file ? "__file__" : atPort.value;
+  const log = file ? null : logPort.value || null;
+  const generation = (name: string) => store.sessions.find(s => s.port === name && s.connected && !s.closing)?.generation;
+  const sessionGeneration = file ? null : generation(port);
+  const logGeneration = log ? generation(log) : null;
+  if (!file && (!sessionGeneration || !portOptions.value.some(o => o.value === port))) {
+    message.warning("请选择已连接的 AT 口"); return;
+  }
+  if (log && (!logGeneration || !logPortOptions.value.some(o => o.value === log))) {
+    message.warning("请重新选择日志口"); return;
+  }
   analyzing.value = true;
-  report.value = null;
-  expandedAnomalies.value.clear();
-  expandedEvents.value.clear();
   try {
-    let port = "";
-    let logPortArg: string | null = null;
-    let file: string | null = null;
-
-    if (sourceMode.value === "file") {
-      if (!filePath.value) { message.warning("请选择日志文件"); return; }
-      file = filePath.value;
-      port = "__file__";
-    } else {
-      if (!atPort.value) { message.warning("请选择 AT 口"); return; }
-      port = atPort.value;
-      logPortArg = (logPort.value as string) || null;
-    }
-
-    report.value = await invoke<LogAnalysisReport>("analyze_log", {
-      port,
-      logPort: logPortArg,
-      filePath: file,
+    const result = await invoke<LogAnalysisReport>("analyze_log", {
+      port, sessionGeneration, logPort: log, logGeneration, filePath: file,
     });
-    if (!report.value.at && !report.value.raw) {
-      message.info("未获取到日志数据");
-    }
+    reset();
+    expandedAnomalies.value.clear();
+    expandedEvents.value.clear();
+    report.value = result;
+    reportSource.value = file ? file.split(/[\\/]/).pop()! : [port, log].filter(Boolean).join(" + ");
+    if (!result.at && !result.raw) message.info("未获取到日志数据");
   } catch (e: any) {
     message.error(`分析失败：${e}`);
   } finally {
@@ -176,18 +178,19 @@ function severityColor(sev: string) {
       </n-radio-group>
 
       <template v-if="sourceMode === 'serial'">
-        <n-select v-model:value="atPort" :options="portOptions" size="small" placeholder="AT 口" style="width: 160px" />
-        <n-select v-model:value="logPort" :options="logPortOptions" size="small" placeholder="log 口（可选）" clearable style="width: 180px" />
+        <n-select v-model:value="atPort" :disabled="analyzing" :options="portOptions" size="small" placeholder="AT 口" style="width: 160px" />
+        <n-select v-model:value="logPort" :disabled="analyzing" :options="logPortOptions" size="small" placeholder="log 口（可选）" clearable style="width: 180px" />
       </template>
       <template v-else>
         <n-input v-model:value="filePath" size="small" placeholder="选择导出的日志文件" readonly style="width: 300px" />
-        <n-button size="small" secondary @click="pickFile">浏览…</n-button>
+        <n-button size="small" secondary :disabled="analyzing" @click="pickFile">浏览…</n-button>
       </template>
 
-      <n-button type="primary" size="small" :loading="analyzing" @click="analyze">分析</n-button>
+      <n-button type="primary" size="small" :loading="analyzing" :disabled="sourceMode === 'file' ? !filePath : !atPort" @click="analyze">分析</n-button>
     </div>
 
     <div v-if="report" class="la-results">
+      <div class="source-label" role="status">分析结果来自 <b>{{ reportSource }}</b><span v-if="analyzing"> · 正在分析新数据</span></div>
       <div class="report-filters">
         <n-input v-model:value="query" size="small" clearable placeholder="指令、模块或错误信息" style="width: 196px" />
         <select v-model="severity" aria-label="事件级别">
@@ -241,7 +244,7 @@ function severityColor(sev: string) {
       <!-- log 口分析 -->
       <div v-if="report.raw" class="section">
         <div class="section-head">
-          <h3>log 口分析</h3>
+          <h3>日志事件</h3>
           <span class="summary">{{ report.raw.summary }}</span>
         </div>
         <div class="stat-row">
@@ -276,6 +279,8 @@ function severityColor(sev: string) {
 
 <style scoped>
 .log-analysis { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 16px 20px; max-width: 980px; }
+.source-label { overflow-wrap: anywhere; font-size: 13px; color: var(--text-secondary); }
+.source-label b { color: var(--text-primary); }
 .report-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px; border-radius: 8px; background: var(--surface-raised); color: var(--text-secondary); font-size: 12px; }
 .report-filters select, .report-filters input { color: var(--text-primary); background: var(--surface-raised); border: 1px solid var(--border-default); border-radius: 6px; min-height: 28px; }
 :global([data-theme="dark"] .report-filters input) { color-scheme: dark; }

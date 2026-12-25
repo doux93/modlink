@@ -6,12 +6,24 @@ use tauri::State;
 
 #[tauri::command]
 pub fn import_legacy(path: String) -> Result<QuickCmdsFile, String> {
-    let content = std::fs::read_to_string(&path).map_err(|e| format!("读取失败: {e}"))?;
+    use std::io::Read;
+    let mut content = String::new();
+    const LIMIT: u64 = 5 * 1024 * 1024;
+    std::fs::File::open(&path)
+        .and_then(|f| f.take(LIMIT + 1).read_to_string(&mut content))
+        .map_err(|e| format!("读取失败: {e}"))?;
+    if content.len() as u64 > LIMIT {
+        return Err("INI 文件超过 5 MiB，未导入".into());
+    }
     let name = std::path::Path::new(&path)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "导入配置".into());
-    Ok(import_legacy_ini(&content, &name))
+    let data = import_legacy_ini(&content, &name);
+    if data.groups.iter().all(|g| g.items.is_empty()) {
+        return Err("未找到有效指令，已保留当前配置".into());
+    }
+    Ok(data)
 }
 
 #[tauri::command]
@@ -45,7 +57,7 @@ pub fn restore_quickcmds(paths: State<'_, AppPaths>) -> Result<QuickCmdsFile, St
 
 #[tauri::command]
 pub fn export_legacy(path: String, data: QuickCmdsFile) -> Result<(), String> {
-    let ini = export_legacy_ini(&data);
+    let ini = export_legacy_ini(&data)?;
     let path = validate_output_path(&path, &["ini"])?;
     crate::atomic_file::write(&path, ini.as_bytes())
 }

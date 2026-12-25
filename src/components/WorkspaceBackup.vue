@@ -14,6 +14,7 @@ const message = useMessage();
 const fileInput = ref<HTMLInputElement>();
 const preview = shallowRef<ReturnType<typeof decodeBackup>>();
 const { run, error, busy } = useAsyncAction("操作未完成");
+const revision = ref(0);
 const blocked = computed(() => !store.quickLoaded || !store.quickGuardReady || store.quickClosing || store.quickLoading);
 const count = (file: typeof store.quickCmds) => file?.groups.reduce((sum, g) => sum + g.items.length, 0) ?? 0;
 function exportFile() {
@@ -34,6 +35,7 @@ async function choose(event: Event) {
   preview.value = undefined;
   await run(async () => {
     if (file.size > MAX_BACKUP) throw new Error("备份超过 5 MiB 上限");
+    revision.value = store.quickRevision;
     preview.value = decodeBackup(await file.text());
   });
 }
@@ -41,12 +43,7 @@ async function restore() {
   const data = preview.value;
   if (!data || blocked.value) return;
   await run(async () => {
-    await store.flushQuickCmds();
-    if (blocked.value || store.quickDirty) throw new Error("当前配置仍在变化，请稍后重试");
-    await applyBackup(data, async commands => {
-      await invoke("save_quickcmds", { data: commands });
-      store.quickCmds = commands;
-    });
+    await applyBackup(data, commands => store.replaceQuickCmds(commands, revision.value));
     message.success("工作区已恢复，未向设备发送任何指令");
     emit("close");
   });
@@ -74,7 +71,7 @@ async function restore() {
         <p v-if="preview.file">将替换当前快捷指令，恢复 {{ preview.file.groups.length }} 组、{{ count(preview.file) }} 条指令。建议先导出当前备份。</p>
         <p v-else>仅恢复界面偏好，保留现有指令。</p>
       </div>
-      <p v-if="blocked" role="alert">请先完成快捷指令的加载或修复。</p>
+      <p v-if="blocked && !busy" role="alert">请先完成快捷指令的加载或修复。</p>
       <p v-if="error" role="alert">{{ error }}</p>
     </div>
     <template #footer>

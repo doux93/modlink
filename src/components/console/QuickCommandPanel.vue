@@ -13,6 +13,7 @@ import {
   useMessage,
 } from "naive-ui";
 import { computed, onUnmounted, ref, watch } from "vue";
+import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { Pencil, Trash2, Star, GripVertical } from "@lucide/vue";
 import AppIcon from "../AppIcon.vue";
@@ -27,7 +28,7 @@ defineProps<{ floating?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
 const store = useSerialStore();
 const message = useMessage();
-const editBlocked = computed(() => !store.quickLoaded || !store.quickGuardReady || store.quickClosing);
+const editBlocked = computed(() => !store.quickLoaded || store.quickLoading || !store.quickGuardReady || store.quickClosing);
 const connected = computed(() => store.activeSession?.connected ?? false);
 
 // ---------------- 快捷指令 ----------------
@@ -199,25 +200,39 @@ function removeGroup() {
 }
 
 const { busy: transferring, error: transferError, run: transfer } = useAsyncAction("配置文件操作失败", (error) => message.error(error));
+const incoming = ref<{ file: QuickCmdsFile; revision: number }>();
+const countCommands = (file: QuickCmdsFile) => file.groups.reduce((n, group) => n + group.items.length, 0);
+// Cleared or fractional inputs must not put null/floats into Rust u32 fields.
+const parseWhole = (value: string) => /^\d+$/.test(value.trim()) ? Number(value) : NaN;
 function importIni() {
   return transfer(async () => {
+    const revision = store.quickRevision;
     const path = await openDialog({ filters: [{ name: "老工具配置", extensions: ["ini"] }] });
-    if (!path) return;
-    await store.importLegacy(path as string);
-    activeGroup.value = 0;
-    const file = store.quickCmds!;
-    message.success(`导入成功：${file.groups.length} 组 / ${file.groups.reduce((n, g) => n + g.items.length, 0)} 条指令`);
-    for (const warning of file.warnings) message.warning(warning);
+    if (!path || typeof path !== "string") return;
+    const file = await invoke<QuickCmdsFile>("import_legacy", { path });
+    if (!countCommands(file)) throw new Error("未找到有效指令，已保留当前配置");
+    incoming.value = { file, revision };
+  });
+}
+async function confirmImport() {
+  const preview = incoming.value;
+  if (!preview || editBlocked.value || transferring.value) return;
+  await transfer(async () => {
+    await store.replaceQuickCmds(preview.file, preview.revision);
+    incoming.value = undefined;
+    message.success(`已导入 ${preview.file.groups.length} 组，共 ${countCommands(preview.file)} 条指令`);
   });
 }
 function exportIni() {
   return transfer(async () => {
     if (!store.quickCmds) return;
     const data: QuickCmdsFile = JSON.parse(JSON.stringify(store.quickCmds));
+    if (data.groups.some(g => g.items.length > 25))
+      throw new Error("老版 INI 每组最多 25 条，请拆分分组或在高级工具中导出工作区备份");
     const path = await saveDialog({ defaultPath: `${data.name}_导出.ini`, filters: [{ name: "老工具配置", extensions: ["ini"] }] });
     if (!path) return;
     await store.exportLegacy(path, data);
-    message.success("已导出为老工具 ini 格式");
+    message.success("已导出 INI。备注、收藏和模板功能请用工作区备份保留");
   });
 }
 
@@ -359,7 +374,7 @@ async function execute(request: Plan, items: QuickCommand[]) {
         <span class="loop-cfg">
           循环
           <n-input-number
-            v-model:value="store.quickCmds.loop.times" :disabled="editBlocked"
+            :parse="parseWhole" :max="4294967295" v-model:value="store.quickCmds.loop.times" :disabled="editBlocked"
             size="tiny"
             :min="1"
             style="width: 56px" :show-button="false"
@@ -367,7 +382,7 @@ async function execute(request: Plan, items: QuickCommand[]) {
           />
           次 · 间隔
           <n-input-number
-            v-model:value="store.quickCmds.loop.interval_ms" :disabled="editBlocked"
+            :parse="parseWhole" :max="4294967295" v-model:value="store.quickCmds.loop.interval_ms" :disabled="editBlocked"
             size="tiny"
             :min="0"
             :step="100"
@@ -393,6 +408,23 @@ async function execute(request: Plan, items: QuickCommand[]) {
     </div>
 
 </fieldset>
+<n-modal :show="!!incoming" preset="card" title="导入旧版指令" style="width: min(460px, 92vw)"
+  :closable="!transferring" :mask-closable="!transferring" :close-on-esc="!transferring"
+  @update:show="!transferring && (incoming = undefined)">
+  <div v-if="incoming" class="edit-form">
+    <strong>{{ incoming.file.name }} · {{ incoming.file.groups.length }} 组 · {{ countCommands(incoming.file) }} 条指令</strong>
+    <span>确认后将替换当前的 {{ store.quickCmds ? countCommands(store.quickCmds) : 0 }} 条指令及循环设置。不会向设备发送指令。</span>
+    <span v-for="(warning, i) in incoming.file.warnings.slice(0, 3)" :key="i">{{ warning }}</span>
+    <span v-if="incoming.file.warnings.length > 3">共 {{ incoming.file.warnings.length }} 条提示，仅显示前 3 条。</span>
+    <span v-if="transferError" class="transfer-error" role="alert">{{ transferError }}</span>
+  </div>
+  <template #footer>
+    <div class="modal-actions">
+      <n-button :disabled="transferring" @click="incoming = undefined">取消</n-button>
+      <n-button type="primary" :loading="transferring" :disabled="editBlocked" @click="confirmImport">确认导入</n-button>
+    </div>
+  </template>
+</n-modal>
 <n-modal :show="!!plan" preset="card" style="width: min(480px, 92vw)" title="确认指令" @update:show="dismiss">
   <div v-if="plan" class="edit-form preview">
     <b>{{ plan.target.port }} · {{ plan.items.length }} 条 × {{ plan.times }} 次</b>
@@ -429,7 +461,7 @@ async function execute(request: Plan, items: QuickCommand[]) {
       <n-checkbox v-model:checked="editDraft.append_newline">追加回车换行</n-checkbox>
       <span class="edit-delay">
         延时
-        <n-input-number v-model:value="editDraft.delay_ms" size="small" :min="0" :step="100"
+        <n-input-number v-model:value="editDraft.delay_ms" size="small" :precision="0" :max="60000" :min="0" :step="100"
           style="width: 110px" placeholder="默认" clearable />
         ms
       </span>
