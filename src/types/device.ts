@@ -1,3 +1,5 @@
+import type { Readings } from "../services/modemReadings";
+import type { Project } from "../services/recentProjects";
 export interface DeviceSession {
   port: string;
   baud: number;
@@ -6,6 +8,8 @@ export interface DeviceSession {
   closing?: boolean;
   profileId: string;
   firmware: string;
+  project?: Project;
+  readings?: Readings;
   identification?: "detecting" | "matched" | "unmatched" | "failed";
   profileSource?: "detected" | "manual";
   identificationError?: string;

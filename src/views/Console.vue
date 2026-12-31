@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {
-  NButton,
+  NButton, NModal, useDialog,
   NCheckbox,
   NPopconfirm,
   NInput,
@@ -8,10 +8,10 @@ import {
   NTooltip,
   useMessage,
 } from "naive-ui";
-import { ref, computed, onMounted, onBeforeUnmount, watch } from "vue";
+import { ref, nextTick, onDeactivated, computed, onMounted, onBeforeUnmount, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { X, Cable, FileText, AlertTriangle, Pause, Play, Search, SlidersHorizontal, ArchiveRestore, History } from "@lucide/vue";
+import { X, Cable, FileText, AlertTriangle, Pause, Play, Search, SlidersHorizontal } from "@lucide/vue";
 import CompareSend from "../components/console/CompareSend.vue";
 import { useConsoleSession } from "../composables/useConsoleSession";
 import { newFilter } from "../utils/consoleFrames";
@@ -21,14 +21,17 @@ import AppIcon from "../components/AppIcon.vue";
 import QuickCommandPanel from "../components/console/QuickCommandPanel.vue";
 import TerminalLog from "../components/console/TerminalLog.vue";
 import { useSerialStore } from "../stores/serial";
-import { applicableAtCommands } from "../knowledge";
+import { argumentHint, commandGuide, completions } from "../services/commandGuide";
+import CommandLibrary from "../components/CommandLibrary.vue";
+import DeviceReadings from "../components/console/DeviceReadings.vue";
+import StartDesk from "../components/console/StartDesk.vue";
 import { useUiPrefs } from "../composables/useUiPrefs";
 import { useConsoleLayout } from "../composables/useConsoleLayout";
 import { useAsyncAction } from "../composables/useAsyncAction";
 
 const store = useSerialStore();
 const message = useMessage();
-const { connectDevice, backupOpen, openHistory } = useWorkspace();
+const { connectDevice, commandRequest } = useWorkspace();
 const { activeView } = useUiPrefs();
 const visibleSessionCount = computed(() => store.deviceGroups.length + store.standaloneSessions.length);
 
@@ -58,9 +61,10 @@ async function copy(text: string) {
 }
 function shortcut(e: KeyboardEvent) {
   if (activeView.value !== "console" || e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
-      !e.ctrlKey || e.altKey || document.querySelector(".n-modal, .n-drawer")) return;
+      !e.ctrlKey || e.altKey || document.querySelector(".n-modal, .n-drawer, .n-dialog")) return;
   const key = e.key.toLowerCase();
-  if (key === "f" && searchInput.value) { searchInput.value?.focus(); searchInput.value?.select(); }
+  if (key === "k" && !e.shiftKey) guideOpen.value = true;
+  else if (key === "f" && searchInput.value) { searchInput.value?.focus(); searchInput.value?.select(); }
   else if (e.shiftKey && key === "p" && store.activePort) { if (!e.repeat) freeze(); }
   else if (/^[1-9]$/.test(key) && devices.value[Number(key) - 1]) store.activePort = devices.value[Number(key) - 1].port;
   else if (e.shiftKey && key === "c") {
@@ -124,19 +128,60 @@ function saveLog() { return savePortLog(store.activePort); }
 const input = computed({ get: () => ws.value.input, set: value => { ws.value.input = value; } });
 const connected = computed(() => store.activeSession?.connected ?? false);
 
-/** 输入实时匹配 AT 字典 → 显示语法 + 手册摘录（画像优先，回落到知识库批量文档） */
-const docHint = computed(() => {
-  const t = input.value.trim().toUpperCase();
-  if (t.length < 3 || !t.startsWith("AT")) return null;
-  const profileCmds = store.activeProfile?.at_commands ?? [];
-  const kbCmds = applicableAtCommands(store.knowledge, store.activeProfile).map((item) => item.command);
-  const all = [...profileCmds, ...kbCmds];
-  // 取输入的指令主体（去掉 =?/? 及参数）
-  const body = t.split(/[=?]/)[0];
-  const exact = all.find((c) => c.cmd.toUpperCase() === body);
-  const prefix = exact ?? all.find((c) => c.cmd.toUpperCase().startsWith(body));
-  return prefix ?? null;
-});
+const catalog = computed(() => commandGuide(store.knowledge, store.activeProfile));
+const guideOpen = ref(false);
+const dialog = useDialog();
+const editor = ref<InstanceType<typeof NInput>>();
+const focused = ref(false), composing = ref(false), dismissed = ref(false), choice = ref(0);
+const query = computed(() => ws.value.sendHex || composing.value || /[\r\n]/.test(input.value)
+  ? "" : input.value.trim().toUpperCase().split(/[=?]/)[0]);
+const docHint = computed(() => query.value.length >= 3
+  ? catalog.value.find(c => c.cmd === query.value) : undefined);
+const parameter = computed(() => argumentHint(docHint.value, input.value));
+const suggestions = computed(() => !focused.value || !connected.value || !query.value || dismissed.value
+  ? [] : completions(catalog.value, input.value));
+watch(suggestions, () => { choice.value = 0; });
+watch(input, () => { dismissed.value = false; });
+function resetEditor() {
+  focused.value = composing.value = guideOpen.value = false;
+}
+watch(sessionKey, resetEditor);
+onDeactivated(resetEditor);
+function fillCommand(cmd: string) {
+  const key = sessionKey.value, revision = ws.value.revision, hex = ws.value.sendHex;
+  function apply() {
+    if (key !== sessionKey.value || !connected.value || store.activeSession?.closing ||
+        activeView.value !== "console" || revision !== ws.value.revision || hex !== ws.value.sendHex) {
+      message.warning("设备或草稿已变化，请重新选择指令");
+      return;
+    }
+    ws.value.sendHex = false;
+    ws.value.historyIndex = -1;
+    input.value = cmd;
+    void nextTick(() => { dismissed.value = true; editor.value?.focus(); });
+  }
+  if (input.value && (input.value !== cmd || hex)) {
+    dialog.warning({ title:"替换当前草稿？", content:`将 ${cmd} 填入 ${store.activePort} 的文本输入框。不会自动发送。`,
+      positiveText:"替换草稿", negativeText:"保留原文", onPositiveClick:apply });
+  } else apply();
+}
+watch([commandRequest, activeView], ([request, view]) => {
+  if (!request || view !== "console") return;
+  commandRequest.value = undefined;
+  const s = store.activeSession;
+  if (s?.port !== request.port || s.generation !== request.generation) {
+    message.warning("连接已变化，请重新选择指令");
+    return;
+  }
+  fillCommand(request.command);
+}, { immediate:true, flush:"post" });
+function complete(i: number) {
+  const item = suggestions.value[i];
+  if (!item) return;
+  ws.value.historyIndex = -1;
+  input.value = item.insert;
+  void nextTick(() => { dismissed.value = true; editor.value?.focus(); });
+}
 
 const pending = ref(new Set<string>());
 const sending = computed(() => pending.value.has(sessionKey.value));
@@ -162,7 +207,18 @@ async function send() {
 }
 
 function onKey(e: KeyboardEvent) {
-  if (e.isComposing || e.keyCode === 229) return;
+  if (composing.value || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey) return;
+  const count = suggestions.value.length;
+  if (count && !e.shiftKey) {
+    if (e.key === "Escape") { e.preventDefault(); dismissed.value = true; return; }
+    if (e.key === "Tab" && !e.altKey) { e.preventDefault(); complete(choice.value); return; }
+    if (e.altKey && ["ArrowDown", "ArrowUp"].includes(e.key)) {
+      e.preventDefault();
+      choice.value = (choice.value + count + (e.key === "ArrowDown" ? 1 : -1)) % count;
+      return;
+    }
+  }
+  if (e.altKey) return;
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     if (!e.repeat) void send();
@@ -181,11 +237,16 @@ function onKey(e: KeyboardEvent) {
 <template>
   <div class="console">
     <header class="workspace-heading">
-      <h2>串口控制台</h2>
+      <DeviceReadings v-if="connected" @fill="fillCommand" />
+      <h2 v-else>串口控制台</h2>
+      <n-modal v-model:show="guideOpen" preset="card" title="AT 指令速查" style="width:min(680px,92vw)">
+        <CommandLibrary v-if="guideOpen" popup :initial="query.startsWith('AT') ? query : ''" @close="guideOpen=false" />
+      </n-modal>
       <div class="heading-actions">
+        <n-button size="small" secondary title="Ctrl + K" @click="guideOpen=true">查指令</n-button>
         <n-tooltip trigger="hover">
           <template #trigger><n-button size="small" quaternary aria-label="快捷键说明">快捷键</n-button></template>
-          <div>Ctrl + F　搜索日志<br />Ctrl + Shift + P　暂停或继续显示<br />Ctrl + Shift + C　复制选中日志<br />Ctrl + 1 ~ 9　切换在线设备<br />Shift + Enter　输入换行</div>
+          <div>Ctrl + K　查指令<br />Tab　补全指令<br />Alt + ↑↓　选择候选<br />Esc　收起候选<br />Ctrl + F　搜索日志<br />Ctrl + Shift + P　暂停或继续显示<br />Ctrl + Shift + C　复制选中日志<br />Ctrl + 1 ~ 9　切换在线设备<br />Shift + Enter　输入换行</div>
         </n-tooltip>
         <n-button size="small" quaternary :aria-expanded="quickVisible" aria-controls="console-quick-panel" @click="toggleQuick">{{ quickVisible ? '收起快捷指令' : '展开快捷指令' }}</n-button>
         <n-button size="small" secondary :disabled="!connected" @click="activeView = 'diag'">诊断当前设备</n-button>
@@ -278,17 +339,14 @@ function onKey(e: KeyboardEvent) {
           <span>{{ store.activeSession?.baud }} bps</span>
           <span v-if="compare" class="peer-hint">普通发送仅至 {{ store.activePort }}</span>
         </div>
-        <EmptyState v-if="!connected && !store.activeFrames.length" class="connection-empty" :icon="Cable"
-          :title="store.sessions.length ? '当前设备已断开' : '准备好开始调试了吗'" description="选择 AT 串口与波特率，连接后可发送指令，或运行基础诊断定位问题。"
-          action-label="连接设备" @action="connectDevice">
-          <div v-if="!store.activePort" class="offline-links">
-            <button @click="activeView = 'logs'"><AppIcon :icon="FileText" :size="19" />分析日志</button>
-            <button @click="openHistory"><AppIcon :icon="History" :size="19" />查看执行记录</button>
-            <button @click="backupOpen = true"><AppIcon :icon="ArchiveRestore" :size="19" />备份与恢复</button>
-          </div>
-          <n-button v-if="!store.activePort && store.previousLog" :loading="savingLog"
+        <template v-if="!store.activePort">
+          <StartDesk />
+          <n-button v-if="store.previousLog" :loading="savingLog"
             @click="savePortLog(store.previousLog.port, true)">导出上次 {{ store.previousLog.port }}</n-button>
-        </EmptyState>
+        </template>
+        <EmptyState v-else-if="!connected && !store.activeFrames.length" class="connection-empty" :icon="Cable"
+          title="当前设备已断开" description="请核对设备与波特率，重新连接后可继续调试。"
+          action-label="连接设备" @action="connectDevice" />
         <TerminalLog v-else
           :frames="displayedFrames"
           :source-key="`${store.activePort}:${store.activeSession?.generation ?? 0}`"
@@ -318,6 +376,7 @@ function onKey(e: KeyboardEvent) {
         </div>
         <div v-if="store.activePort && docHint" class="doc-hint">
           <span class="doc-cmd">{{ docHint.syntax || docHint.cmd }}</span>
+          <b v-if="parameter">{{ parameter }}</b>
           <n-tag v-if="docHint.risk !== 'none'" size="tiny" type="error" :bordered="false">
             <AppIcon :icon="AlertTriangle" :size="11" />
             高危: {{ docHint.risk }}
@@ -326,7 +385,8 @@ function onKey(e: KeyboardEvent) {
         </div>
         <div v-if="store.activePort" class="input-bar">
           <n-input
-            v-model:value="input"
+            ref="editor" v-model:value="input" @focus="focused=true" @blur="focused=false;composing=false"
+            @compositionstart="composing=true" @compositionend="composing=false"
             type="textarea"
             :rows="2"
             :placeholder="ws.sendHex ? '输入 Hex，如 1A 2B 3C' : '输入 AT 指令，Enter 发送，↑↓ 历史'"
@@ -337,6 +397,13 @@ function onKey(e: KeyboardEvent) {
             <n-checkbox v-model:checked="ws.appendNewline" size="small">回车换行</n-checkbox>
             <CompareSend v-if="compare" :peer="compare" :text="input" :enabled="connected && !sending && !ws.sendHex && ws.appendNewline" />
             <n-button type="primary" :disabled="!connected || sending" :loading="sending" @click="send">发送</n-button>
+          </div>
+          <div v-if="suggestions.length" class="suggest">
+            <div>Tab 补全　Alt + ↑↓ 选择　Esc 收起</div>
+            <button v-for="(item,i) in suggestions" :key="item.cmd" tabindex="-1" :aria-pressed="choice===i"
+              @mousedown.prevent @click="complete(i)">
+              <b>{{ item.insert }}</b><span>{{ item.doc }}</span><strong v-if="item.risk!=='none'">注意风险</strong>
+            </button>
           </div>
         </div>
       </section>
@@ -391,9 +458,15 @@ function onKey(e: KeyboardEvent) {
 .connection-empty { flex: 1; overflow-y:auto; justify-content:safe center; min-height:0; background: radial-gradient(ellipse at 50% 20%,var(--brand-primary-soft),transparent 58%),var(--surface-raised); border: 1px solid var(--border-subtle); border-radius: 12px; }
 .connection-empty :deep(.empty-title) { font-size:19px; margin: 4px 0; }
 .connection-empty :deep(.empty-desc) { max-width: 380px; margin: 0 0 10px; line-height:1.8; }
-.offline-links { display:flex; gap:6px; flex-wrap:wrap; justify-content:center; margin-top:24px; }
-.offline-links button { display:flex; background:transparent; gap:8px; padding:9px 12px; align-items:center; color:var(--text-secondary); border:1px solid var(--border-subtle); border-radius:8px; cursor:pointer; font:inherit; font-size:13px; }
-.offline-links button:hover { color:var(--brand-primary); background:var(--brand-primary-soft); }
+.input-bar { position:relative; }
+.suggest { position:absolute; bottom:calc(100% + 5px); left:0; width:min(100%,540px); z-index:4; padding:5px; border:1px solid var(--border-default); border-radius:10px; background:var(--surface-raised); box-shadow:0 6px 20px #00142c1a; box-sizing:border-box; }
+.suggest div { padding:3px 9px; font-size:12px; color:var(--text-secondary); }
+.suggest button { display:flex; align-items:center; gap:8px; width:100%; padding:6px 9px; font:inherit; text-align:left; background:transparent; color:var(--text-primary); border:0; border-radius:5px; cursor:pointer; }
+.suggest button:hover,.suggest button[aria-pressed=true] { background:var(--brand-primary-soft); }
+.suggest b { color:var(--brand-primary); font:600 13px Consolas,monospace; min-width:94px; }
+.suggest strong { color:var(--status-danger); flex:none; font-size:12px; }
+.suggest span,.suggest b { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.suggest span { font-size:12px; }
 .input-bar { background:var(--surface-raised); padding:7px; border-radius:10px; border:1px solid var(--border-subtle); }
 .input-bar:focus-within { border-color:var(--brand-primary); }
 .input-side { min-width:86px; }
@@ -485,7 +558,7 @@ function onKey(e: KeyboardEvent) {
 
 .workspace-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 40px; padding: 6px 14px; flex-shrink: 0; }
 .workspace-heading h2 { font-size: 14px; line-height: 24px; margin: 0; font-weight: 600; }
-.heading-actions { display: flex; align-items: center; gap: 8px; }
+.heading-actions { display: flex; flex:none; align-items: center; gap: 4px; }
 .toolbar { padding: 6px 14px; background: transparent; gap: 6px 10px; flex-shrink: 0; }
  .toolbar .search { flex: 1 1 130px; min-width: 118px; max-width: 340px; }
 .toolbar { gap: 5px 8px; }

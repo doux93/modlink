@@ -1,3 +1,4 @@
+import { observe } from "./modemReadings";
 import { markRaw, toRaw } from "vue";
 import type { Frame } from "../types";
 import type { DeviceSession } from "../types/device";
@@ -34,6 +35,10 @@ export function createSerialEvents(workspace: Workspace) {
         session.connected = false;
         workspace.lastError = `${event.port}: ${event.error}`;
         continue;
+      }
+      if (event.dir === "rx" && event.text.length <= 240 && event.text.includes("+")) {
+        session.readings ??= {};
+        observe(session.readings, event);
       }
       const frames = groups.get(event.port) ?? [];
       frames.push(event);

@@ -1,5 +1,6 @@
 import { computed, reactive, shallowRef, watch } from "vue";
 import { useSerialStore, type SessionInfo } from "../stores/serial";
+import { saveDisplay } from "../services/recentProjects";
 import { makeFilter, newFilter } from "../utils/consoleFrames";
 import type { Frame } from "../types";
 
@@ -24,6 +25,16 @@ export function useConsoleSession() {
       workspaces.set(session, state);
     }
     return state;
+  });
+  watch(() => store.activeSession?.project, project => {
+    if (project) {
+      workspace.value.showTime = project.showTime;
+      workspace.value.showHex = project.showHex;
+    }
+  }, { immediate: true, flush: "sync" });
+  watch(() => [workspace.value.showTime, workspace.value.showHex], () => {
+    const project = store.activeSession?.project;
+    if (project) saveDisplay(project, workspace.value.showTime, workspace.value.showHex);
   });
   const sessionKey = computed(() => `${store.activePort}:${store.activeSession?.generation}`);
   const devices = computed(() => store.sessions.filter(s =>

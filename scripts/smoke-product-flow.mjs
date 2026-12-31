@@ -104,6 +104,29 @@ try{
  assert((await page.locator('.device-availability').innerText()).includes('通用基础诊断'));
  await screenshot('light-device-status.png');
  await page.locator('.device-details summary').click();
+ const editor=page.locator('.input-bar textarea');
+ await editor.fill('AT+CS');
+ await page.locator('.suggest').waitFor();
+ await screenshot('light-completion.png');
+ await editor.press('Tab');
+ assert.equal(await editor.inputValue(),'AT+CSQ');
+ await editor.fill('');
+ await editor.press('Control+k');
+ const lookup=page.locator('.n-modal .finder input');
+ await lookup.fill('注册');
+ await page.locator('.library article h3').filter({hasText:'AT+CEREG'}).waitFor();
+ await screenshot('light-command-guide.png');
+ await lookup.press('Enter');
+ await page.locator('.n-modal').waitFor({state:'hidden'});
+ assert.equal(await editor.inputValue(),'AT+CEREG?');
+ await editor.press('Control+k');
+ await lookup.fill('AT+CSQ');
+ await lookup.press('Enter');
+ await page.getByRole('button',{name:'保留原文',exact:true}).click();
+ assert.equal(await editor.inputValue(),'AT+CEREG?');
+ await page.locator('.n-dialog').waitFor({state:'hidden'});
+ await editor.fill('');
+ assert.deepEqual(await page.evaluate(()=>window.__queries),[]);
  await page.getByRole('link',{name:'设备诊断',exact:true}).click();await page.locator('.diag').waitFor();
  await screenshot('light-diagnosis-ready.png');
  await page.getByRole('button',{name:'开始检查',exact:true}).click();
@@ -157,6 +180,19 @@ try{
  ]));
  await page.locator('.terminal .line').first().waitFor();
  await screenshot('dark-console-compact.png');
+ await page.locator('.readings').click();
+ await page.locator('.read-body').filter({hasText:'-67 dBm'}).waitFor();
+ assert((await page.locator('.read-body').innerText()).includes('CME 10'));
+ // Allow the modal wrapper's enter transition to finish before capturing it.
+ await page.locator('.read-body').evaluate(async el=>{
+  await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+  for(let node=el;node;node=node.parentElement) {
+   await Promise.allSettled(node.getAnimations().filter(a=>a.effect?.getTiming().iterations!==Infinity).map(a=>a.finished));
+  }
+ });
+ await screenshot('dark-readings.png');
+ await page.keyboard.press('Escape');
+ await page.locator('.read-body').waitFor({state:'hidden'});
  const compact = await page.evaluate(() => ({
   headingHeight:document.querySelector('.workspace-heading').getBoundingClientRect().height,
   terminalHeight:document.querySelector('.io .terminal').getBoundingClientRect().height,
@@ -166,6 +202,22 @@ try{
  assert(compact.headingHeight <= 44, 'Console heading must remain one compact row');
  assert(compact.terminalHeight >= 420, 'Compact window must prioritize log height');
  assert.equal(compact.redundantTabs,0, 'A single device must not repeat the device selector in a tab row');
+ await page.locator('.readings').click();
+ await page.getByRole('button',{name:'生成 AI 分析草稿',exact:true}).click();
+ const aiDraft=page.locator('.ai textarea').first();
+ await page.waitForFunction(()=>document.querySelector('.ai textarea')?.value.includes('-67 dBm'));
+ assert((await aiDraft.inputValue()).includes('+CME ERROR: 10'));
+ assert.equal(await page.locator('.context-preview').count(),0);
+ const attachment=page.getByText('本次附带日志',{exact:true});
+ await attachment.click();
+ await page.locator('.context-preview summary').click();
+ const preview=await page.locator('.context-preview pre').innerText();
+ assert(preview.includes('+CSQ: 23,99'));
+ await page.evaluate(()=>window.__emitFixtureEvent('serial://frames',[{generation:1,seq:5,ts:Date.now(),port:'COM3',dir:'rx',kind:'raw',text:'later'}]));
+ assert.equal(await page.locator('.context-preview pre').innerText(),preview);
+ await attachment.click();
+ await page.getByRole('link',{name:'串口控制台',exact:true}).click();
+ await page.locator('.console').waitFor();
  // Exercise the real connection UI with a second fixture device and a paired log port.
  await page.locator('.device-context').getByRole('button',{name:'添加设备',exact:true}).click();
  await page.locator('.connection-dialog').waitFor();
@@ -277,7 +329,7 @@ try{
  assert.equal(await draft.inputValue(),'中文草稿');
  await page.getByRole('button',{name:'暂停',exact:true}).click();
  await page.evaluate(()=>window.__emitFixtureEvent('serial://frames',Array.from({length:20000},(_,i)=>({
-  generation:1,seq:i+5,ts:Date.now(),port:'COM3',dir:'rx',kind:'response',text:'sample['+i+'] '+(i%13===0?'wrapped '.repeat(30):'OK'),
+  generation:1,seq:i+6,ts:Date.now(),port:'COM3',dir:'rx',kind:'response',text:'sample['+i+'] '+(i%13===0?'wrapped '.repeat(30):'OK'),
  }))));
  assert((await page.locator('.io .terminal').innerText()).includes('+CME ERROR'));
  await page.getByRole('button',{name:'继续',exact:true}).click();
@@ -345,9 +397,18 @@ try{
  await buttonNamed('停止').click();
  await buttonNamed('导出报告').waitFor();
  await page.locator('.head-actions').filter({hasText:'已停止'}).waitFor();
+ await page.evaluate(()=>localStorage.setItem('ml.lastView','console'));
+ await page.reload();
+ const project=page.locator('.recent .open').filter({hasText:'COM3'}).first();
+ await project.waitFor();
+ await screenshot('light-projects.png');
+ await project.click();
+ await page.locator('.connection-dialog .port-hint').filter({hasText:'已识别 AT 口 · COM3'}).waitFor();
+ assert.equal(await page.getByLabel('波特率',{exact:true}).inputValue(),'57600');
+ assert.deepEqual(await page.evaluate(()=>window.__queries),[]);
  assert.deepEqual(errors,[]);
  const screenshots=(await readdir(output)).filter(name=>name.endsWith('.png')).length;
- await writeFile(path.join(output,'result.json'), JSON.stringify({passed:true, fixture:true, commit:process.env.GITHUB_SHA, checks:['compact scenario controls and visible stop during scroll','scenario cancellation completes','workspace backup validation and restore', 'guarded compare query and log restoration', 'draft isolation', 'drag, favorite and preview', '20k virtual rows, pause and literal filters', 'port memory', 'connection with custom settings', 'diagnostic result', 'AI draft handoff without sending', 'compact layout', 'compact heading and log height', 'single-device tab removal', 'empty panel stays closed', 'saved commands open automatically', 'dual-port automatic collapse', 'floating panel preserves terminal width', 'panel Escape returns focus', 'wide inline layout', 'explicit closed preference survives resize', 'device state and available actions', 'dark text contrast', 'settings failure preserves draft and saved state', 'settings retry applies saved state', 'partial group close retains state and retries', 'quick save failure retains edits and retries', 'AI is unverified until a successful test', 'AI failed connection retries without sending device logs'], screenshots, compact, dual, contrast},null,2));
+ await writeFile(path.join(output,'result.json'), JSON.stringify({passed:true, fixture:true, commit:process.env.GITHUB_SHA, checks:['cancel draft replacement', 'AI preview is opt-in and frozen', 'Tab and Ctrl K fill only', 'signal and error readings', 'restore project without sending', 'compact scenario controls and visible stop during scroll','scenario cancellation completes','workspace backup validation and restore', 'guarded compare query and log restoration', 'draft isolation', 'drag, favorite and preview', '20k virtual rows, pause and literal filters', 'port memory', 'connection with custom settings', 'diagnostic result', 'AI draft handoff without sending', 'compact layout', 'compact heading and log height', 'single-device tab removal', 'empty panel stays closed', 'saved commands open automatically', 'dual-port automatic collapse', 'floating panel preserves terminal width', 'panel Escape returns focus', 'wide inline layout', 'explicit closed preference survives resize', 'device state and available actions', 'dark text contrast', 'settings failure preserves draft and saved state', 'settings retry applies saved state', 'partial group close retains state and retries', 'quick save failure retains edits and retries', 'AI is unverified until a successful test', 'AI failed connection retries without sending device logs'], screenshots, compact, dual, contrast},null,2));
  console.log(`Visual preview flows passed: connected fixture, diagnosis, AI handoff, ${screenshots} screenshots; no hardware used.`);
 }catch(error){
  await page.screenshot({path:path.join(output,'failure.png')}).catch(()=>{});

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CommandLibrary from "../components/CommandLibrary.vue";
 import {
   NButton,
   NCard,
@@ -319,11 +320,12 @@ watch(
     <header class="kb-header">
       <div>
         <h2>知识中心</h2>
-        <p>内置知识 + 型号手册扩展</p>
+        <p>按用途或指令查语法，连接后可填入控制台</p>
       </div>
       <n-button size="small" :loading="refreshing" @click="refresh">刷新状态</n-button>
     </header>
 
+    <n-card title="AT 指令速查" size="small" class="kb-card"><CommandLibrary /></n-card>
     <n-card title="当前设备知识能力" size="small" class="kb-card">
       <div class="effective-summary">
         <div>

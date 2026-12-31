@@ -34,7 +34,7 @@ at_commands:
     syntax: "AT+CSQ"
     category: network
     risk: none
-    doc: "查询信号质量，rssi 0-31，99=无信号，dBm = rssi*2-113。"
+    doc: "查询信号质量，rssi 0-31，99=读数未知，dBm = rssi*2-113。"
   - cmd: "AT+CEREG"
     syntax: "AT+CEREG? / AT+CEREG=<n>"
     category: network

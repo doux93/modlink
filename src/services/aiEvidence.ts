@@ -235,7 +235,7 @@ function systemPrompt(question: string, manualEvidence: ManualSearchResult[]): s
 2. 重启/擦除/恢复出厂类指令必须在 steps 里标 risk 字段（reboot/erase）。
 3. 不得虚构 AT 指令；不确定的指令先说明依据或建议查询手册。
 4. 回答用中文，简洁、结论先行；错误码优先调 lookup_error_code。
-5. 需要更多日志时调 get_recent_log；怀疑入网问题时可提议 run_diagnostic 跑"入网连通性推荐检查"。
+5. 需要更多日志时请用户选择并附加日志快照；怀疑入网问题时可提议 run_diagnostic 跑"入网连通性推荐检查"。
 ${manualRule}
 7. 证据适用性必须准确表达：exact 是当前精确型号资料；series 只代表同系列参考，不得声称已在当前型号验证；unknown 是适用范围未知的参考资料，不得用于 AT 执行授权；generic 若来自当前已验证型号包的全文，是该型号包明确携带的通用适用资料，可以据此回答和提议指令，但不得描述成当前型号专属或实测资料。禁止把这种 generic 全文误报为“知识库缺少当前型号依据”。
 8. AI 提议 AT 指令前，应结合内置 AT 卡片校验指令格式和风险，不能只凭手册摘要生成。上下文若给出"AT 命令目录"，它就是当前型号的权威命令清单：清单类问题以它为准，不得把目录中已有的命令说成未检索到，也不得跨命令族混用。

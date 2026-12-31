@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {
-  NButton,
+  NButton, NCheckbox,
   NInput,
   useDialog,
   useMessage,
@@ -54,11 +54,12 @@ onMounted(async () => {
 });
 
 onActivated(async () => {
-  await refreshCapabilities();
+  void refreshCapabilities();
   const pending = execStore.consumeAiPrompt();
   if (pending) {
-    input.value = pending;
-    ui.value.push({ kind: "note", text: "已载入执行分析内容，请确认后发送。" });
+    attachedLog.value = null;
+    input.value = input.value.trim() ? input.value + "\n\n" + pending : pending;
+    ui.value.push({ kind: "note", text: "已载入分析草稿，请核对设备和内容后发送。" });
     await nextTick();
     await scrollBottom();
   }
@@ -211,7 +212,7 @@ async function callLLM(
   const mode = activeManualMode();
   const body = {
     messages: [{ role: "system", content: systemPrompt(question, manualEvidence) }, ...llmMessages.value],
-    tools: toolsForMode(mode),
+    tools: toolsForMode(mode).filter(tool => tool.function.name !== "get_recent_log"),
     temperature: 0.2,
   };
   setRequestStage(request, "waiting");
@@ -361,8 +362,7 @@ async function agentLoop(
         }
         ui.value.push({ kind: "note", text: `AI 检索了手册知识库：${args.query}` });
       } else if (name === "get_recent_log") {
-        result = recentLog(Math.min(args.lines ?? 80, 300), args.filter) || "(无日志)";
-        ui.value.push({ kind: "note", text: `AI 查看了最近日志${args.filter ? `（过滤: ${args.filter}）` : ""}` });
+        result = "只能使用用户已附加的日志片段，如需更多请用户提供。";
       } else if (name === "run_diagnostic") {
         ui.value.push({
           kind: "diagnostic",
@@ -666,8 +666,9 @@ async function send(preset?: string) {
   ui.value.push({ kind: "user", text: q });
   llmMessages.value.push({
     role: "user",
-    content: `${q}\n\n[自动附带·最近串口日志]\n${recentLog(settings.value.recent_log_lines) || "(暂无)"}`,
+    content: attachedLog.value ? `${q}\n\n[用户选择的串口日志快照]\n${attachedLog.value.text}` : q,
   });
+  attachedLog.value = null;
   if (!aiConfigured.value && !ruleMode.value) {
     ruleMode.value = true;
     ui.value.push({ kind: "note", text: "AI 尚未配置，先使用离线规则；可在右上角完成配置并测试连接。" });
@@ -702,6 +703,7 @@ async function retryOnline() {
 }
 
 function clearChat() {
+  attachedLog.value = null;
   conversationVersion += 1;
   cancelActiveRequest(false);
   pendingTools.clear();
@@ -716,6 +718,7 @@ function clearChat() {
 watch(
   () => deviceContextKey(captureTarget(), store.activeProfileId),
   () => {
+    attachedLog.value = null;
     conversationVersion += 1;
     cancelActiveRequest(false);
     pendingTools.clear();
@@ -743,7 +746,15 @@ function onInputKey(event: KeyboardEvent) {
   }
 }
 const connected = computed(() => store.activeSession?.connected ?? false);
-const attachedLogCount = computed(() => Math.min(store.activeFrames.length, settings.value.recent_log_lines));
+const attachedLog = ref<{count:number; text:string} | null>(null);
+function attachLog(enabled:boolean) {
+  const count = Math.min(store.activeFrames.length, settings.value.recent_log_lines);
+  attachedLog.value = enabled && count > 0 ? { count, text:recentLog(count) } : null;
+}
+function draftQuestion(q:string) {
+  input.value = input.value.trim() ? input.value + "\n" + q : q;
+  if (q === QUICK_ASKS[0] && !attachedLog.value) message.info("如需附带日志，请勾选并核对内容后发送。");
+}
 const manualLabel = computed(() => capabilitiesLoading.value ? "正在检查资料" : activeManualMode() === "fulltext" ? "可检索全文手册" : activeManualMode() === "preview" ? "仅有摘要参考" : "暂无可用手册");
 </script>
 
@@ -779,12 +790,12 @@ const manualLabel = computed(() => capabilitiesLoading.value ? "正在检查资�
     <p v-if="aiConnectionError" class="connection-error" role="alert">{{ aiConnectionError }}</p>
     <div class="ai-context" aria-label="本轮分析上下文">
       <span>目标设备 <b>{{ connected ? store.activePort : '未连接，可咨询或分析已有材料' }}</b></span>
-      <span>自动附带日志 <b>{{ attachedLogCount }} 条</b></span><span>资料 <b>{{ manualLabel }}</b></span>
+      <n-checkbox size="small" :checked="!!attachedLog" :disabled="busy || (!attachedLog && !store.activeFrames.length)" @update:checked="attachLog">本次附带日志</n-checkbox><span>资料 <b>{{ manualLabel }}</b></span>
       <n-button v-if="!connected" size="small" secondary @click="connectDevice">连接设备</n-button>
       <n-button v-if="!aiConfigured" size="small" secondary @click="openSettings">配置 AI 服务</n-button>
       <n-button v-if="connected" size="small" text @click="activeView = 'diag'">返回诊断与复测</n-button>
     </div>
-    <details v-if="attachedLogCount" class="context-preview"><summary>查看随问题发送的最近串口日志</summary><pre>{{ recentLog(settings.recent_log_lines) }}</pre></details>
+    <details v-if="attachedLog" class="context-preview"><summary>核对 {{ attachedLog.count }} 条日志快照 · 发送后保留在本次对话中</summary><pre>{{ attachedLog.text }}</pre></details>
     <div ref="listRef" class="chat">
       <div v-if="!ui.length" class="welcome">
         <div class="welcome-head">
@@ -792,7 +803,7 @@ const manualLabel = computed(() => capabilitiesLoading.value ? "正在检查资�
           <p>{{ connected ? "可以分析当前设备的日志，也可以从诊断结果带入异常。AI 给出的执行建议会先请你确认。" : "连接设备后可分析现场问题；也可以先描述故障，或粘贴已有日志。可用资料范围显示在上方。" }}</p>
         </div>
         <div class="quick-asks">
-          <n-button v-for="q in QUICK_ASKS" :key="q" size="small" secondary @click="send(q)">
+          <n-button v-for="q in QUICK_ASKS" :key="q" size="small" secondary @click="draftQuestion(q)">
             {{ q }}
           </n-button>
         </div>

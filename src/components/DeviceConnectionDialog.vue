@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, markRaw, ref, watch } from "vue";
 import { NButton, NCheckbox, NInput, NModal, NSelect, useMessage } from "naive-ui";
 import { useSerialStore } from "../stores/serial";
 import { portRole, portKey, loadPort, rememberPort, validBaud } from "../utils/portPreferences";
+import { rememberProject, matchProject, forgetProjects } from "../services/recentProjects";
 import { useWorkspace } from "../composables/useWorkspace";
 
 const store = useSerialStore();
 const message = useMessage();
-const { connectionOpen } = useWorkspace();
+const { connectionOpen, project } = useWorkspace();
 const port = ref<string | null>(null);
 const baud = ref(115200);
 const name = ref("");
@@ -41,7 +42,8 @@ function restore() {
   advanced.value = !!logPort.value;
 }
 function forget() {
-  if (selected.value) rememberPort(selected.value, null);
+  if (selected.value) { forgetProjects(selected.value); rememberPort(selected.value, null); }
+  project.value = undefined;
   restore();
 }
 const canConnect = computed(() => store.listening && !!port.value && availablePorts.value.some((p) => p.value === port.value && !p.disabled)
@@ -53,6 +55,23 @@ async function refresh(initial = false) {
   try {
     await store.refreshPorts();
     const free = store.ports.filter(p => availablePorts.value.some(o => o.value === p.name && !o.disabled));
+    if (project.value) {
+      const saved = project.value;
+      const { at, log } = matchProject(saved, free);
+      port.value = at?.name ?? null;
+      if (!at) {
+        error.value = `${saved.port} 未找到、已占用或设备信息已变化。请重新选择串口。`;
+        return;
+      }
+      baud.value = saved.baud;
+      name.value = saved.label;
+      logPort.value = log && logOptions.value.some(o => !o.disabled && o.value === log.name) ? log.name : null;
+      logBaud.value = saved.logBaud;
+      advanced.value = !!saved.log;
+      if (saved.log && !logPort.value) error.value = `日志口 ${saved.log} 不可用，请核对后继续。`;
+      project.value = undefined;
+      return;
+    }
     const current = free.find(p => p.name === port.value);
     if (initial || !current) {
       const preferred = current && (loadPort(current) || store.sessions.some(s => s.port === current.name));
@@ -67,13 +86,14 @@ async function refresh(initial = false) {
   finally { refreshing.value = false; }
 }
 watch(connectionOpen, (open) => {
-  if (!open) return;
+  if (!open) { project.value = undefined; return; }
   name.value = ""; logPort.value = null; advanced.value = false;
   baud.value = store.baud; logBaud.value = 921600;
+  refreshing.value = true;
   port.value = store.selPort || null;
   void refresh(true);
 }, { immediate: true });
-watch(port, restore, { flush: "sync" });
+watch(port, () => { if (!refreshing.value) { project.value = undefined; error.value = ""; } restore(); }, { flush: "sync" });
 
 async function connect() {
   if (!canConnect.value || busy.value || !port.value) return;
@@ -105,6 +125,11 @@ async function connect() {
       baud: baud.value, name: name.value.trim(), logKey: log ? portKey(log) : "",
       logBaud: store.sessions.find(s => s.port === log?.name)?.baud ?? 921600,
     });
+    const opened = store.sessions.find(s => s.port === targetPort && s.connected);
+    if (selected.value && opened) {
+      const paired = store.sessions.find(s => s.port === log?.name && s.connected);
+      opened.project = markRaw(rememberProject(selected.value, opened.baud, name.value.trim(), paired ? log : undefined, paired?.baud));
+    }
     connectionOpen.value = false;
     message.success(`已连接 ${targetPort}，正在识别型号`);
     if (store.lastError) message.warning(store.lastError);

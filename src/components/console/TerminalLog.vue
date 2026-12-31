@@ -67,7 +67,7 @@ function urcAnnotation(frame: Frame) {
 
 function lineClass(frame: Frame) {
   if (frame.dir === "tx") return "ln-tx";
-  if (frame.kind === "final") return frame.text.includes("ERROR") ? "ln-error" : "ln-ok";
+  if (frame.kind === "final") return /^(OK|CONNECT)\b/i.test(frame.text.trim()) ? "ln-ok" : "ln-error";
   return frame.kind === "urc" ? "ln-urc" : "ln-rx";
 }
 
